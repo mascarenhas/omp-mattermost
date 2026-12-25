@@ -45,9 +45,10 @@ Host Mattermost presence daemon (`omp-mattermostd`) and extension for [`oh-my-pi
 
 ### Install & load the `omp` extension
 
-From a local checkout of `omp-mattermost` (for example `~/Code/omp-mattermost`), install dependencies and load the extension into `omp`:
+Clone `omp-mattermost`, install dependencies, and load the extension into `omp`:
 
 ```bash
+git clone https://github.com/mascarenhas/omp-mattermost.git ~/Code/omp-mattermost
 cd ~/Code/omp-mattermost
 bun install
 

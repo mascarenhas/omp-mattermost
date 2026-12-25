@@ -5,6 +5,14 @@
   "type": "module",
   "description": "Host Mattermost presence daemon and oh-my-pi (omp) extension with durable SQLite mailbox, sidecar credential binding, and receipted turn-boundary wakes.",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/mascarenhas/omp-mattermost.git"
+  },
+  "homepage": "https://github.com/mascarenhas/omp-mattermost#readme",
+  "bugs": {
+    "url": "https://github.com/mascarenhas/omp-mattermost/issues"
+  },
   "bin": {
     "omp-mattermostd": "./src/daemon/main.ts"
   },
