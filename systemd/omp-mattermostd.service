@@ -1,0 +1,17 @@
+[Unit]
+Description=omp Mattermost Presence Daemon (omp-mattermostd)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.bun/bin/bun %h/Code/omp-mattermost/src/daemon/main.ts serve
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=3
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=default.target
