@@ -1,5 +1,5 @@
 #!/usr/bin/env bun
-// Hermetic end-to-end suite against the REAL compiled `omp` (19.8.14) binary, a live
+// Hermetic end-to-end suite against the REAL compiled `omp` (19.8.15) binary, a live
 // `omp-mattermostd` daemon process, a mock Mattermost HTTP+WS server, and a scripted mock LLM.
 //
 // Runs strictly with isolated throwaway HOME + PI_CODING_AGENT_DIR (cleaned up in `finally`)
@@ -13,7 +13,7 @@ import { join } from "node:path";
 import { resolveOmpBin, stripNodeModulesBins } from "../../scripts/omp-bin.ts";
 import { OWNED_TOOL_NAMES, SUPPORTED_HOST } from "../../src/env.ts";
 import { DaemonIpcClient } from "../../src/extension/ipc-client.ts";
-import type { MattermostPostRaw, StatusOkData } from "../../src/protocol.ts";
+import type { MattermostFileInfoRaw, MattermostPostRaw, StatusOkData } from "../../src/protocol.ts";
 import { MockLlm, type Script, tool, type WireRequest } from "./mock-llm.ts";
 
 const REPO = join(import.meta.dir, "..", "..");
@@ -32,6 +32,11 @@ interface MockMmUser {
 	is_bot: boolean;
 }
 
+interface MockMmFile {
+	info: MattermostFileInfoRaw;
+	bytes: Uint8Array<ArrayBuffer>;
+}
+
 class MockMattermostServer {
 	readonly channelId = "ch-mural-e2e";
 	readonly teamId = "team-e2e";
@@ -43,6 +48,9 @@ class MockMattermostServer {
 	]);
 	readonly posts: MattermostPostRaw[] = [];
 	readonly createdPosts: MattermostPostRaw[] = [];
+	readonly files = new Map<string, MockMmFile>();
+	/** Files received through `POST /api/v4/files`, in order. */
+	readonly uploads: MockMmFile[] = [];
 	#seq = 1;
 	#postSeq = 1;
 	#server: Bun.Server<{ authed: boolean }> | undefined;
@@ -120,7 +128,42 @@ class MockMattermostServer {
 		this.#server?.stop(true);
 	}
 
-	addPost(opts: { userId: string; message: string; rootId?: string; createAt?: number; emitWs?: boolean }): MattermostPostRaw {
+	addFile(userId: string, name: string, mimeType: string, bytes: Uint8Array<ArrayBuffer>): MockMmFile {
+		const id = `mmfile${this.files.size + 1}`;
+		const file: MockMmFile = {
+			info: {
+				id,
+				user_id: userId,
+				channel_id: this.channelId,
+				create_at: Date.now(),
+				name,
+				extension: name.split(".").at(-1) ?? "",
+				size: bytes.byteLength,
+				mime_type: mimeType,
+			},
+			bytes,
+		};
+		this.files.set(id, file);
+		return file;
+	}
+
+	#filesInfo(post: MattermostPostRaw): MattermostFileInfoRaw[] {
+		return (post.file_ids ?? []).flatMap(id => this.files.get(id)?.info ?? []);
+	}
+
+	/** REST responses embed file metadata; like the real server, the WebSocket `posted` event does not. */
+	#restPost(post: MattermostPostRaw): MattermostPostRaw {
+		return post.file_ids?.length ? { ...post, metadata: { files: this.#filesInfo(post) } } : post;
+	}
+
+	addPost(opts: {
+		userId: string;
+		message: string;
+		rootId?: string;
+		createAt?: number;
+		emitWs?: boolean;
+		fileIds?: string[];
+	}): MattermostPostRaw {
 		const now = opts.createAt ?? Date.now() + this.#postSeq;
 		const post: MattermostPostRaw = {
 			id: `mm-post-${this.#postSeq++}`,
@@ -132,7 +175,12 @@ class MockMattermostServer {
 			root_id: opts.rootId ?? "",
 			message: opts.message,
 			type: "",
+			...(opts.fileIds?.length ? { file_ids: opts.fileIds } : {}),
 		};
+		for (const id of opts.fileIds ?? []) {
+			const file = this.files.get(id);
+			if (file) file.info.post_id = post.id;
+		}
 		this.posts.push(post);
 		if (opts.emitWs) {
 			const sender = this.users.get(opts.userId)?.username ?? "unknown";
@@ -205,28 +253,62 @@ class MockMattermostServer {
 			const postsMap: Record<string, MattermostPostRaw> = {};
 			const order: string[] = [];
 			for (const p of [...selected].reverse()) {
-				postsMap[p.id] = p;
+				postsMap[p.id] = this.#restPost(p);
 				order.push(p.id);
 			}
 			return Response.json({ order, posts: postsMap });
 		}
 
 		if (req.method === "POST" && url.pathname === "/api/v4/posts") {
-			const body = (await req.json()) as { channel_id: string; message: string; root_id?: string };
+			const body = (await req.json()) as {
+				channel_id: string;
+				message: string;
+				root_id?: string;
+				file_ids?: string[];
+			};
 			const created = this.addPost({
 				userId: "u-vega",
 				message: body.message,
 				rootId: body.root_id ?? "",
 				emitWs: true,
+				fileIds: body.file_ids,
 			});
 			this.createdPosts.push(created);
-			return Response.json(created, { status: 201 });
+			return Response.json(this.#restPost(created), { status: 201 });
+		}
+
+		if (req.method === "POST" && url.pathname === "/api/v4/files") {
+			const form = await req.formData();
+			if (form.get("channel_id") !== this.channelId) {
+				return Response.json({ message: "bad channel_id" }, { status: 400 });
+			}
+			const uploaded: MockMmFile[] = [];
+			for (const part of form.getAll("files")) {
+				if (typeof part === "string") return Response.json({ message: "files must be parts" }, { status: 400 });
+				uploaded.push(this.addFile("u-vega", part.name, part.type, new Uint8Array(await part.arrayBuffer())));
+			}
+			this.uploads.push(...uploaded);
+			return Response.json({ file_infos: uploaded.map(f => f.info), client_ids: [] }, { status: 201 });
+		}
+
+		const fileMatch = /^\/api\/v4\/files\/([^/]+)(\/info)?$/.exec(url.pathname);
+		if (req.method === "GET" && fileMatch) {
+			const file = this.files.get(decodeURIComponent(fileMatch[1]!));
+			if (!file) return Response.json({ message: "not found" }, { status: 404 });
+			if (fileMatch[2]) return Response.json(file.info);
+			return new Response(file.bytes, { headers: { "content-type": file.info.mime_type } });
+		}
+
+		const postFilesMatch = /^\/api\/v4\/posts\/([^/]+)\/files\/info$/.exec(url.pathname);
+		if (req.method === "GET" && postFilesMatch) {
+			const p = this.posts.find(x => x.id === decodeURIComponent(postFilesMatch[1]!));
+			return p ? Response.json(this.#filesInfo(p)) : Response.json({ message: "not found" }, { status: 404 });
 		}
 
 		const postMatch = /^\/api\/v4\/posts\/([^/]+)$/.exec(url.pathname);
 		if (req.method === "GET" && postMatch) {
 			const p = this.posts.find(x => x.id === decodeURIComponent(postMatch[1]!));
-			return p ? Response.json(p) : Response.json({ message: "not found" }, { status: 404 });
+			return p ? Response.json(this.#restPost(p)) : Response.json({ message: "not found" }, { status: 404 });
 		}
 
 		const threadMatch = /^\/api\/v4\/posts\/([^/]+)\/thread$/.exec(url.pathname);
@@ -236,7 +318,7 @@ class MockMattermostServer {
 			const postsMap: Record<string, MattermostPostRaw> = {};
 			const order: string[] = [];
 			for (const p of matched) {
-				postsMap[p.id] = p;
+				postsMap[p.id] = this.#restPost(p);
 				order.push(p.id);
 			}
 			return Response.json({ order, posts: postsMap });
@@ -822,6 +904,84 @@ const SCENARIOS: Record<string, ScenarioDef> = {
 				"daemon acking summarized backlog batch",
 			);
 			assertNoTokenLeak(c, e, run, "overflow-backlog-summarization");
+		},
+	},
+
+	"attachments-inbound-and-outbound": {
+		async run(e, c) {
+			// Two distinct images, so the inbound bytes on the LLM wire cannot be the outbound ones.
+			const pixel = Buffer.from("R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7", "base64");
+			const inbound = (await new Bun.Image(pixel).resize(320, 200).png().bytes()) as Uint8Array<ArrayBuffer>;
+			const outbound = (await new Bun.Image(pixel).resize(64, 48).png().bytes()) as Uint8Array<ArrayBuffer>;
+			writeFileSync(join(e.root, "result.png"), outbound, { mode: 0o600 });
+			writeFileSync(join(e.root, ".env"), `MM_TOKEN=${CANARY_TOKEN}\n`, { mode: 0o600 });
+			const inboundFile = e.mm.addFile("u-alice", "chart.png", "image/png", inbound);
+
+			const run = await runOmp(e, "Look at the incoming image and answer with your own.", {
+				allowHeadless: true,
+				script: {
+					rules: [
+						{
+							times: 1,
+							reply: () => {
+								setTimeout(() => {
+									e.mm.addPost({
+										userId: "u-alice",
+										message: "Chart attached for @vega",
+										emitWs: true,
+										fileIds: [inboundFile.info.id],
+									});
+								}, 30);
+								return { delayMs: 500, tools: [tool("mattermost_status")] };
+							},
+						},
+						{
+							when: req => /Attachments \(1;[^\n]*\[id=\w+/.test(req.transcript),
+							times: 1,
+							reply: req => ({
+								tools: [
+									tool("mattermost_attachment", {
+										file_id: /Attachments \(1;[^\n]*\[id=(\w+)/.exec(req.transcript)![1]!,
+									}),
+								],
+							}),
+						},
+						{
+							when: req => req.transcript.includes("UNTRUSTED PEER CONTENT"),
+							times: 1,
+							reply: {
+								tools: [tool("mattermost_post", { message: "Here is mine", attachments: ["result.png"] })],
+							},
+						},
+						{
+							when: req => req.transcript.includes("Uploaded 1 attachment(s)"),
+							times: 1,
+							reply: { tools: [tool("mattermost_post", { message: "Leaking", attachments: [".env"] })] },
+						},
+					],
+					default: { text: "Done with attachments." },
+				},
+			});
+			c.eq(run.code, 0, `omp exited 0 (stderr=${run.stderr})`);
+
+			const transcript = run.requests.at(-1)?.transcript ?? "";
+			c.ok(transcript.includes('name="chart.png"'), "live post header carried hydrated attachment metadata");
+			const inboundBase64 = Buffer.from(inbound).toString("base64");
+			const viewRequest = run.requests.find(r => r.rule === 2);
+			c.ok(
+				JSON.stringify(viewRequest?.body ?? {}).includes(`data:image/png;base64,${inboundBase64}`),
+				"mattermost_attachment put the original image bytes on the LLM wire",
+			);
+
+			c.eq(e.mm.uploads.length, 1, "exactly one file was uploaded (the secret never left the host)");
+			const upload = e.mm.uploads[0];
+			c.eq(upload?.info.name, "result.png", "upload kept its filename");
+			c.ok(upload !== undefined && Buffer.from(upload.bytes).equals(outbound), "uploaded bytes match the local PNG");
+			c.eq(e.mm.createdPosts.length, 1, "only the post with the allowed attachment was created");
+			c.eq(e.mm.createdPosts[0]?.message, "Here is mine", "created post kept its caption");
+			c.eq(e.mm.createdPosts[0]?.file_ids, upload ? [upload.info.id] : [], "created post references the upload");
+			c.ok(run.requests.some(r => r.rule === 3), "secret upload was attempted");
+			assertNoTokenLeak(c, e, run, "attachments-inbound-and-outbound");
 		},
 	},
 

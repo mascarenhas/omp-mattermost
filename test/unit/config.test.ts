@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
 	ALLOW_HEADLESS_ENV,
+	ATTACHMENTS_DIR_ENV,
 	CONFIG_PATH_ENV,
 	REGISTRY_PATH_ENV,
 	SUMMARIZER_MODEL_ENV,
@@ -111,6 +112,91 @@ describe("assertPrivateRegularFile & strict .env parser", () => {
 		const envPath = join(dir, "bad.env");
 		writePrivateFile(envPath, "MM_TOKEN=abc\n", 0o640);
 		expect(() => parseEnvFileStrict(envPath)).toThrow(/0640/);
+	});
+});
+
+describe("attachment settings", () => {
+	function writeSidecar(root: string, extra: Record<string, unknown>): string {
+		const profilePath = join(root, "WHOAMI.md");
+		writePrivateFile(profilePath, "# vega\n");
+		writePrivateJsonAtomic(join(root, "mattermost.json"), {
+			url: "http://mm.example.test:8065",
+			token: "tok-vega-secret",
+			channelId: "ch-1",
+			...extra,
+		});
+		return profilePath;
+	}
+
+	test("sidecar overrides limits; global defaults and env set the cache directory", () => {
+		const root = canonicalizeProfilePath(makeTempDir());
+		const profilePath = writeSidecar(root, {
+			maxAttachmentsPerPost: 10,
+			maxUploadBytes: 2_048,
+			maxDownloadBytes: 52_428_800,
+			transcodePngToJpeg: true,
+		});
+		const configPath = join(root, "config.json");
+		writePrivateJsonAtomic(configPath, {
+			version: 1,
+			defaults: { attachmentsDir: "/srv/from-config", attachmentCacheMaxBytes: 1_048_576, maxUploadBytes: 4_096 },
+			profiles: [profilePath],
+		});
+		const env = { HOME: root, [CONFIG_PATH_ENV]: configPath, [REGISTRY_PATH_ENV]: join(root, "registry.json") };
+
+		const loaded = loadDaemonConfiguration(env);
+		expect(loaded.warnings).toEqual([]);
+		expect(loaded.defaults).toMatchObject({
+			attachmentsDir: "/srv/from-config",
+			attachmentCacheMaxBytes: 1_048_576,
+			maxUploadBytes: 4_096,
+			transcodePngToJpeg: false,
+		});
+		expect(loaded.agents.get(profilePath)!.defaults).toMatchObject({
+			maxAttachmentsPerPost: 10,
+			maxUploadBytes: 2_048,
+			maxDownloadBytes: 52_428_800,
+			transcodePngToJpeg: true,
+		});
+		expect(loadDaemonConfiguration({ ...env, [ATTACHMENTS_DIR_ENV]: "/srv/from-env" }).defaults.attachmentsDir).toBe(
+			"/srv/from-env",
+		);
+	});
+
+	test.each([
+		["attachmentsDir", " "],
+		["maxAttachmentsPerPost", 0],
+		["maxAttachmentsPerPost", 11],
+		["maxUploadBytes", 1_023],
+		["maxUploadBytes", 52_428_801],
+		["maxDownloadBytes", 52_428_801],
+		["attachmentCacheMaxBytes", 1_048_575],
+		["attachmentCacheMaxBytes", 1_073_741_825],
+		["transcodePngToJpeg", "yes"],
+	] as const)("ignores out-of-range %s=%p with a warning", (key, value) => {
+		const root = makeTempDir();
+		const configPath = join(root, "config.json");
+		writePrivateJsonAtomic(configPath, { version: 1, defaults: { [key]: value } });
+		const loaded = loadDaemonConfiguration({
+			HOME: root,
+			[CONFIG_PATH_ENV]: configPath,
+			[REGISTRY_PATH_ENV]: join(root, "registry.json"),
+		});
+		expect(loaded.defaults[key]).toBe(DEFAULT_DAEMON_DEFAULTS[key]);
+		expect(loaded.warnings.join("\n")).toContain(`"${key}"`);
+	});
+
+	test("sensitivePaths lists the profile, both sidecars, and referenced credential files", () => {
+		const root = canonicalizeProfilePath(makeTempDir());
+		const envFile = join(root, "creds.txt");
+		const tokenFile = join(root, "token.txt");
+		writePrivateFile(envFile, "MM_USERNAME=vega\n");
+		writePrivateFile(tokenFile, "tok-from-file\n");
+		const profilePath = writeSidecar(root, { envFile: "creds.txt", tokenFile });
+		const resolved = resolveSidecarForProfile(profilePath, DEFAULT_DAEMON_DEFAULTS, { HOME: root });
+		expect(resolved!.sensitivePaths!.toSorted()).toEqual(
+			[profilePath, join(root, "mattermost.json"), join(root, "mattermost.env"), envFile, tokenFile].toSorted(),
+		);
 	});
 });
 

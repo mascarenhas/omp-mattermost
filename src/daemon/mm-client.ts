@@ -4,9 +4,11 @@
 
 import { randomBytes } from "node:crypto";
 import {
+	FILE_ID_RE,
 	isRecord,
 	redactSecrets,
 	type BackfillGap,
+	type MattermostFileInfoRaw,
 	type MattermostPostRaw,
 	type WsConnectionState,
 } from "../protocol.ts";
@@ -26,6 +28,13 @@ export class MattermostHttpError extends Error {
 	) {
 		super(message);
 		this.name = "MattermostHttpError";
+	}
+}
+
+export class MattermostFileTooLargeError extends Error {
+	constructor(readonly maxBytes: number) {
+		super(`Mattermost file exceeds the ${maxBytes} byte download limit`);
+		this.name = "MattermostFileTooLargeError";
 	}
 }
 
@@ -55,6 +64,8 @@ export interface MattermostClientOptions {
 	wsHeartbeatMs?: number;
 	wsPongTimeoutMs?: number;
 	requestTimeoutMs?: number;
+	/** Per-attempt deadline for file uploads and downloads. */
+	transferTimeoutMs?: number;
 	reconnectBaseMs?: number;
 	reconnectMaxMs?: number;
 	backfillPerPage?: number;
@@ -67,6 +78,7 @@ export interface MattermostClientOptions {
 }
 
 const DEFAULT_REQUEST_TIMEOUT_MS = 15_000;
+const DEFAULT_TRANSFER_TIMEOUT_MS = 60_000;
 const DEFAULT_WS_HEARTBEAT_MS = 30_000;
 const DEFAULT_WS_PONG_TIMEOUT_MS = 15_000;
 const DEFAULT_RECONNECT_BASE_MS = 1_000;
@@ -101,6 +113,34 @@ function comparePostsChrono(a: MattermostPostRaw, b: MattermostPostRaw): number 
 	return a.id.localeCompare(b.id);
 }
 
+function optionalNumber(value: unknown): number | undefined {
+	return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+}
+
+/** Copies only known fields, dropping the bulky `mini_preview` thumbnail. */
+function normalizeFileInfo(raw: unknown): MattermostFileInfoRaw | null {
+	if (!isRecord(raw) || typeof raw.id !== "string" || !FILE_ID_RE.test(raw.id)) return null;
+	const width = optionalNumber(raw.width);
+	const height = optionalNumber(raw.height);
+	return {
+		id: raw.id,
+		name: typeof raw.name === "string" && raw.name ? raw.name : "attachment",
+		size: optionalNumber(raw.size) ?? 0,
+		mime_type: typeof raw.mime_type === "string" && raw.mime_type ? raw.mime_type : "application/octet-stream",
+		...(typeof raw.post_id === "string" && raw.post_id ? { post_id: raw.post_id } : {}),
+		...(typeof raw.channel_id === "string" && raw.channel_id ? { channel_id: raw.channel_id } : {}),
+		...(typeof raw.extension === "string" && raw.extension ? { extension: raw.extension } : {}),
+		...(width ? { width } : {}),
+		...(height ? { height } : {}),
+		delete_at: optionalNumber(raw.delete_at) ?? 0,
+	};
+}
+
+function normalizeFileInfoList(raw: unknown): MattermostFileInfoRaw[] {
+	if (!Array.isArray(raw)) return [];
+	return raw.map(normalizeFileInfo).filter(info => info !== null);
+}
+
 function normalizeRawPost(raw: unknown): MattermostPostRaw | null {
 	if (!isRecord(raw)) return null;
 	const id = typeof raw.id === "string" ? raw.id : "";
@@ -110,6 +150,14 @@ function normalizeRawPost(raw: unknown): MattermostPostRaw | null {
 	const updateAt =
 		typeof raw.update_at === "number" && Number.isFinite(raw.update_at) ? raw.update_at : createAt;
 	const deleteAt = typeof raw.delete_at === "number" && Number.isFinite(raw.delete_at) ? raw.delete_at : 0;
+	// Mattermost serializes "no files" as `null`; only an absent field means "not reported".
+	const fileIds =
+		raw.file_ids === null
+			? []
+			: Array.isArray(raw.file_ids)
+				? raw.file_ids.filter((fid): fid is string => typeof fid === "string" && FILE_ID_RE.test(fid))
+				: undefined;
+	const files = isRecord(raw.metadata) ? normalizeFileInfoList(raw.metadata.files) : [];
 	return {
 		id,
 		create_at: createAt,
@@ -120,6 +168,8 @@ function normalizeRawPost(raw: unknown): MattermostPostRaw | null {
 		root_id: typeof raw.root_id === "string" ? raw.root_id : "",
 		message: typeof raw.message === "string" ? raw.message : "",
 		type: typeof raw.type === "string" ? raw.type : "",
+		...(fileIds ? { file_ids: fileIds } : {}),
+		...(files.length > 0 ? { metadata: { files } } : {}),
 	};
 }
 
@@ -169,12 +219,46 @@ function parseWsPostPayload(raw: unknown): MattermostPostRaw | null {
 	return normalizeRawPost(raw);
 }
 
+async function readBodyCapped(res: Response, maxBytes: number): Promise<Buffer> {
+	const declared = Number(res.headers.get("content-length") ?? 0);
+	if (declared > maxBytes) {
+		await res.body?.cancel().catch(() => {});
+		throw new MattermostFileTooLargeError(maxBytes);
+	}
+	if (!res.body) return Buffer.alloc(0);
+	const reader = res.body.getReader();
+	const chunks: Uint8Array[] = [];
+	let total = 0;
+	for (;;) {
+		const { done, value } = await reader.read();
+		if (done) return Buffer.concat(chunks, total);
+		total += value.byteLength;
+		if (total > maxBytes) {
+			await reader.cancel().catch(() => {});
+			throw new MattermostFileTooLargeError(maxBytes);
+		}
+		chunks.push(value);
+	}
+}
+
+interface RequestSpec<T> {
+	method: "GET" | "POST";
+	path: string;
+	accept: string;
+	contentType?: string;
+	body?: string | FormData;
+	timeoutMs: number;
+	/** Reads a 2xx body; runs under the same deadline as the request itself. */
+	consume: (res: Response) => Promise<T>;
+}
+
 export class MattermostClient implements MattermostClientApi {
 	readonly #urls: string[];
 	readonly #token: string;
 	readonly #wsHeartbeatMs: number;
 	readonly #wsPongTimeoutMs: number;
 	readonly #requestTimeoutMs: number;
+	readonly #transferTimeoutMs: number;
 	readonly #reconnectBaseMs: number;
 	readonly #reconnectMaxMs: number;
 	readonly #backfillPerPage: number;
@@ -213,6 +297,7 @@ export class MattermostClient implements MattermostClientApi {
 		this.#wsHeartbeatMs = options.wsHeartbeatMs ?? DEFAULT_WS_HEARTBEAT_MS;
 		this.#wsPongTimeoutMs = options.wsPongTimeoutMs ?? DEFAULT_WS_PONG_TIMEOUT_MS;
 		this.#requestTimeoutMs = options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
+		this.#transferTimeoutMs = options.transferTimeoutMs ?? DEFAULT_TRANSFER_TIMEOUT_MS;
 		this.#reconnectBaseMs = options.reconnectBaseMs ?? DEFAULT_RECONNECT_BASE_MS;
 		this.#reconnectMaxMs = options.reconnectMaxMs ?? DEFAULT_RECONNECT_MAX_MS;
 		this.#backfillPerPage = Math.max(1, Math.min(200, options.backfillPerPage ?? BACKFILL_PER_PAGE));
@@ -246,7 +331,23 @@ export class MattermostClient implements MattermostClientApi {
 		this.#handlers?.onStateChange?.(state, this.activeUrl, this.usingFallback, cleanError);
 	}
 
-	async #restRequest<T>(method: "GET" | "POST", path: string, body?: unknown): Promise<T> {
+	#restRequest<T>(method: "GET" | "POST", path: string, body?: unknown): Promise<T> {
+		return this.#request<T>({
+			method,
+			path,
+			accept: "application/json",
+			...(body !== undefined ? { contentType: "application/json", body: JSON.stringify(body) } : {}),
+			timeoutMs: this.#requestTimeoutMs,
+			consume: async res => {
+				const text = await res.text();
+				if (!text.trim()) return {} as T;
+				return JSON.parse(text) as T;
+			},
+		});
+	}
+
+	async #request<T>(spec: RequestSpec<T>): Promise<T> {
+		const { method, path } = spec;
 		const order: number[] = [this.#activeIdx];
 		for (let i = 0; i < this.#urls.length; i++) {
 			if (i !== this.#activeIdx) order.push(i);
@@ -258,27 +359,23 @@ export class MattermostClient implements MattermostClientApi {
 			const base = this.#urls[idx]!;
 			const endpoint = `${base}/api/v4/${cleanPath}`;
 			const controller = new AbortController();
-			const timeoutId = this.#timers.setTimeout(() => controller.abort(), this.#requestTimeoutMs);
+			const timeoutId = this.#timers.setTimeout(() => controller.abort(), spec.timeoutMs);
 			try {
 				const headers: Record<string, string> = {
 					Authorization: `Bearer ${this.#token}`,
-					Accept: "application/json",
+					Accept: spec.accept,
 				};
 				const init: RequestInit = {
 					method,
 					headers,
 					signal: controller.signal,
 				};
-				if (body !== undefined) {
-					headers["Content-Type"] = "application/json";
-					init.body = JSON.stringify(body);
-				}
+				if (spec.contentType) headers["Content-Type"] = spec.contentType;
+				if (spec.body !== undefined) init.body = spec.body;
 				const res = await this.#fetchImpl(endpoint, init);
 				if (res.ok) {
 					this.#activeIdx = idx;
-					const text = await res.text();
-					if (!text.trim()) return {} as T;
-					return JSON.parse(text) as T;
+					return await spec.consume(res);
 				}
 				const errText = this.#redact((await res.text().catch(() => "")).slice(0, 500));
 				const httpErr = new MattermostHttpError(
@@ -291,7 +388,10 @@ export class MattermostClient implements MattermostClientApi {
 				}
 				lastError = httpErr;
 			} catch (err) {
-				if (err instanceof MattermostHttpError && err.status >= 400 && err.status < 500) {
+				if (
+					err instanceof MattermostFileTooLargeError ||
+					(err instanceof MattermostHttpError && err.status >= 400 && err.status < 500)
+				) {
 					throw err;
 				}
 				const rawMsg = err instanceof Error ? err.message : String(err);
@@ -391,11 +491,12 @@ export class MattermostClient implements MattermostClientApi {
 		message: string,
 		rootId?: string,
 		pendingPostId?: string,
+		fileIds?: readonly string[],
 	): Promise<MattermostPostRaw> {
 		// #62 #3: Attach one stable `pending_post_id` across primary & fallback attempts so
 		// Mattermost's 30 s server-side deduplication prevents duplicate posts on dropped replies.
 		const dedupId = pendingPostId?.trim() || `omp:${this.#now()}:${randomBytes(6).toString("hex")}`;
-		const payload: Record<string, string> = {
+		const payload: Record<string, string | readonly string[]> = {
 			channel_id: channelId,
 			message,
 			pending_post_id: dedupId,
@@ -403,10 +504,64 @@ export class MattermostClient implements MattermostClientApi {
 		if (rootId && rootId.trim()) {
 			payload.root_id = rootId.trim();
 		}
+		if (fileIds && fileIds.length > 0) payload.file_ids = fileIds;
 		const data = await this.#restRequest<unknown>("POST", "posts", payload);
 		const parsed = normalizeRawPost(data);
 		if (!parsed) throw new Error("Mattermost POST /posts returned malformed post object");
 		return parsed;
+	}
+
+	async getFileInfo(fileId: string): Promise<MattermostFileInfoRaw | null> {
+		try {
+			return normalizeFileInfo(await this.#restRequest<unknown>("GET", `files/${encodeURIComponent(fileId)}/info`));
+		} catch (err) {
+			if (err instanceof MattermostHttpError && (err.status === 404 || err.status === 400)) return null;
+			throw err;
+		}
+	}
+
+	async getPostFilesInfo(postId: string): Promise<MattermostFileInfoRaw[]> {
+		try {
+			return normalizeFileInfoList(
+				await this.#restRequest<unknown>("GET", `posts/${encodeURIComponent(postId)}/files/info`),
+			);
+		} catch (err) {
+			if (err instanceof MattermostHttpError && (err.status === 404 || err.status === 400)) return [];
+			throw err;
+		}
+	}
+
+	async uploadFile(
+		channelId: string,
+		filename: string,
+		bytes: Uint8Array<ArrayBuffer>,
+		mimeType: string,
+	): Promise<MattermostFileInfoRaw> {
+		const form = new FormData();
+		// Mattermost parses the multipart stream in order and needs the channel before the file.
+		form.append("channel_id", channelId);
+		form.append("files", new Blob([bytes], { type: mimeType }), filename);
+		const data = await this.#request<unknown>({
+			method: "POST",
+			path: "files",
+			accept: "application/json",
+			body: form,
+			timeoutMs: this.#transferTimeoutMs,
+			consume: res => res.json(),
+		});
+		const info = isRecord(data) ? normalizeFileInfoList(data.file_infos)[0] : undefined;
+		if (!info) throw new Error("Mattermost POST /files returned no file info");
+		return info;
+	}
+
+	downloadFile(fileId: string, maxBytes: number): Promise<Buffer> {
+		return this.#request({
+			method: "GET",
+			path: `files/${encodeURIComponent(fileId)}`,
+			accept: "*/*",
+			timeoutMs: this.#transferTimeoutMs,
+			consume: res => readBodyCapped(res, maxBytes),
+		});
 	}
 
 	/**

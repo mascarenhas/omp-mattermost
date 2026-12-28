@@ -7,6 +7,7 @@ import { dirname } from "node:path";
 import {
 	computeThreadTag,
 	isRecord,
+	type AttachmentMeta,
 	type BackfillGap,
 	type DeliveryBatch,
 	type DeliveryOverflowMeta,
@@ -18,12 +19,14 @@ import {
 	type ResolvedChannelConfig,
 	type WakePolicy,
 } from "../protocol.ts";
+import { attachmentsFromPost } from "./attachments.ts";
 import type {
 	ChannelCursorRecord,
 	EnrichedInboxInput,
 	MailboxStoreApi,
 	MattermostUserInfo,
 	SnapshotBatchOptions,
+	StoredAttachment,
 } from "./contracts.ts";
 
 interface CursorRow {
@@ -55,6 +58,7 @@ interface InboxRow {
 	delivery_id: string | null;
 	delivered_at: number | null;
 	acked_at: number | null;
+	attachments_json: string;
 }
 
 const DEFAULT_USER_CACHE_TTL_MS = 3_600_000;
@@ -141,6 +145,7 @@ function rowToDeliveryPost(row: InboxRow, maxPostChars: number, boardRootId?: st
 		message = message.slice(0, maxPostChars);
 		truncated = true;
 	}
+	const attachments = JSON.parse(row.attachments_json) as AttachmentMeta[];
 	return {
 		postId: row.post_id,
 		channelId: row.channel_id,
@@ -154,6 +159,7 @@ function rowToDeliveryPost(row: InboxRow, maxPostChars: number, boardRootId?: st
 		truncated,
 		createAt: row.create_at,
 		updateAt: row.update_at,
+		...(attachments.length > 0 ? { attachments } : {}),
 	};
 }
 
@@ -252,6 +258,7 @@ export class MailboxStore implements MailboxStoreApi {
 				delivery_id TEXT,
 				delivered_at INTEGER,
 				acked_at INTEGER,
+				attachments_json TEXT NOT NULL DEFAULT '[]',
 				PRIMARY KEY (agent_id, post_id)
 			);
 
@@ -263,6 +270,16 @@ export class MailboxStore implements MailboxStoreApi {
 
 			CREATE INDEX IF NOT EXISTS idx_inbox_agent_channel_order
 				ON inbox (agent_id, channel_id, create_at, post_id);
+
+			CREATE TABLE IF NOT EXISTS inbox_attachments (
+				agent_id TEXT NOT NULL,
+				file_id TEXT NOT NULL,
+				post_id TEXT NOT NULL,
+				PRIMARY KEY (agent_id, file_id)
+			);
+
+			CREATE INDEX IF NOT EXISTS idx_inbox_attachments_post
+				ON inbox_attachments (agent_id, post_id);
 
 			CREATE TABLE IF NOT EXISTS users_cache (
 				server_key TEXT NOT NULL,
@@ -306,6 +323,83 @@ export class MailboxStore implements MailboxStoreApi {
 				PRIMARY KEY (agent_id, channel_id, post_id)
 			);
 		`);
+		// v0.1.0 mailboxes predate attachments.
+		const inboxColumns = this.#db.query("PRAGMA table_info(inbox)").all() as Array<{ name: string }>;
+		if (!inboxColumns.some(col => col.name === "attachments_json")) {
+			this.#db.exec("ALTER TABLE inbox ADD COLUMN attachments_json TEXT NOT NULL DEFAULT '[]'");
+		}
+	}
+
+	/** Points `inbox_attachments` at exactly the files currently attached to `postId`. */
+	#indexAttachments(agentId: string, postId: string, attachments: readonly AttachmentMeta[]): void {
+		this.#db.query("DELETE FROM inbox_attachments WHERE agent_id = ? AND post_id = ?").run(agentId, postId);
+		const upsert = this.#db.query(
+			`INSERT INTO inbox_attachments (agent_id, file_id, post_id) VALUES (?, ?, ?)
+			 ON CONFLICT(agent_id, file_id) DO UPDATE SET post_id = excluded.post_id`,
+		);
+		for (const att of attachments) upsert.run(agentId, att.fileId, postId);
+	}
+
+	/** Applies an edited post to its non-deleted row; callers run it inside a transaction. */
+	#updateEditedRow(agentId: string, input: EnrichedInboxInput): boolean {
+		const p = input.post;
+		const row = this.#db
+			.query("SELECT attachments_json FROM inbox WHERE agent_id = ? AND post_id = ? AND status != 'deleted'")
+			.get(agentId, p.id) as { attachments_json: string } | null;
+		if (!row) return false;
+		const updateAt = p.update_at || p.create_at;
+		const message = p.message ?? "";
+		const attachments = attachmentsFromPost(p, JSON.parse(row.attachments_json) as AttachmentMeta[]);
+		const attachmentsJson = JSON.stringify(attachments);
+		const res = this.#db
+			.query(
+				`UPDATE inbox
+				 SET message = ?, update_at = ?, username = ?, is_bot = ?, channel_name = ?, attachments_json = ?
+				 WHERE agent_id = ? AND post_id = ?
+				   AND (update_at < ? OR (update_at = ? AND (message != ? OR attachments_json != ?)))`,
+			)
+			.run(
+				message,
+				updateAt,
+				input.username,
+				encodeIsBot(input.isBot),
+				input.channelName,
+				attachmentsJson,
+				agentId,
+				p.id,
+				updateAt,
+				updateAt,
+				message,
+				attachmentsJson,
+			);
+		if (res.changes === 0) return false;
+		if (attachmentsJson !== row.attachments_json) this.#indexAttachments(agentId, p.id, attachments);
+		return true;
+	}
+
+	#deletePost(agentId: string, postId: string, deleteAt: number, post: MattermostPostRaw | undefined): boolean {
+		const updateAt = Math.max(post?.update_at ?? 0, deleteAt);
+		const res = this.#db
+			.query(
+				`UPDATE inbox
+				 SET status = 'deleted',
+				     delete_at = ?,
+				     update_at = MAX(update_at, ?),
+				     delivery_id = CASE WHEN status = 'pending' THEN NULL ELSE delivery_id END
+				 WHERE agent_id = ? AND post_id = ? AND status != 'deleted'`,
+			)
+			.run(deleteAt, updateAt, agentId, postId);
+		if (res.changes > 0) return true;
+		if (post) {
+			this.#db
+				.query(
+					`INSERT OR IGNORE INTO inbox
+					 (agent_id, post_id, channel_id, channel_name, root_id, user_id, username, create_at, update_at, delete_at, status)
+					 VALUES (?, ?, ?, '', ?, ?, '', ?, ?, ?, 'deleted')`,
+				)
+				.run(agentId, postId, post.channel_id, post.root_id ?? "", post.user_id, post.create_at, updateAt, deleteAt);
+		}
+		return false;
 	}
 
 	close(): void {
@@ -388,8 +482,8 @@ export class MailboxStore implements MailboxStoreApi {
 	): ChannelCursorRecord {
 		const insertInbox = this.#db.query(
 			`INSERT OR IGNORE INTO inbox
-			 (agent_id, post_id, channel_id, channel_name, root_id, user_id, username, is_bot, message, create_at, update_at, delete_at, status, delivery_id, delivered_at, acked_at)
-			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'skipped', NULL, NULL, ?)`,
+			 (agent_id, post_id, channel_id, channel_name, root_id, user_id, username, is_bot, message, create_at, update_at, delete_at, status, delivery_id, delivered_at, acked_at, attachments_json)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'skipped', NULL, NULL, ?, ?)`,
 		);
 
 		const tx = this.#db.transaction(() => {
@@ -403,7 +497,8 @@ export class MailboxStore implements MailboxStoreApi {
 				const deleteAt = p.delete_at ?? 0;
 				const updateAt = p.update_at || p.create_at;
 				if (deleteAt <= 0) {
-					insertInbox.run(
+					const attachments = attachmentsFromPost(p);
+					const res = insertInbox.run(
 						agentId,
 						p.id,
 						p.channel_id || channelId,
@@ -417,7 +512,9 @@ export class MailboxStore implements MailboxStoreApi {
 						updateAt,
 						0,
 						now,
+						JSON.stringify(attachments),
 					);
+					if (res.changes > 0) this.#indexAttachments(agentId, p.id, attachments);
 				}
 				if (updateAt > maxUpdateAt) maxUpdateAt = updateAt;
 				if (isNewerCursorPosition(p.create_at, p.id, maxCreateAt, newestPostId)) {
@@ -476,22 +573,8 @@ export class MailboxStore implements MailboxStoreApi {
 		);
 		const insertInbox = this.#db.query(
 			`INSERT OR IGNORE INTO inbox
-			 (agent_id, post_id, channel_id, channel_name, root_id, user_id, username, is_bot, message, create_at, update_at, delete_at, status, delivery_id, delivered_at, acked_at)
-			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL)`,
-		);
-		const updateEdit = this.#db.query(
-			`UPDATE inbox
-			 SET message = ?, update_at = ?, username = ?, is_bot = ?, channel_name = ?
-			 WHERE agent_id = ? AND post_id = ? AND status != 'deleted'
-			   AND (update_at < ? OR message != ?)`,
-		);
-		const markDeleted = this.#db.query(
-			`UPDATE inbox
-			 SET status = 'deleted',
-			     delete_at = ?,
-			     update_at = MAX(update_at, ?),
-			     delivery_id = CASE WHEN status = 'pending' THEN NULL ELSE delivery_id END
-			 WHERE agent_id = ? AND post_id = ? AND status != 'deleted'`,
+			 (agent_id, post_id, channel_id, channel_name, root_id, user_id, username, is_bot, message, create_at, update_at, delete_at, status, delivery_id, delivered_at, acked_at, attachments_json)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?)`,
 		);
 
 		const tx = this.#db.transaction(() => {
@@ -519,6 +602,7 @@ export class MailboxStore implements MailboxStoreApi {
 					status = "skipped";
 				}
 
+				const attachments = attachmentsFromPost(p);
 				const res = insertInbox.run(
 					agentId,
 					p.id,
@@ -533,8 +617,10 @@ export class MailboxStore implements MailboxStoreApi {
 					p.update_at || p.create_at,
 					deleteAt,
 					status,
+					JSON.stringify(attachments),
 				);
 				if (res.changes > 0) {
+					this.#indexAttachments(agentId, p.id, attachments);
 					if (status === "pending") insertedPending++;
 					else if (status === "skipped") insertedSkipped++;
 					else if (status === "deleted") deleted++;
@@ -542,29 +628,13 @@ export class MailboxStore implements MailboxStoreApi {
 			}
 
 			for (const input of params.editedPosts) {
-				const p = input.post;
-				if (p.type && p.type.trim().length > 0) continue;
-				const updateAt = p.update_at || p.create_at;
-				const message = p.message ?? "";
-				const res = updateEdit.run(
-					message,
-					updateAt,
-					input.username,
-					encodeIsBot(input.isBot),
-					input.channelName,
-					agentId,
-					p.id,
-					updateAt,
-					message,
-				);
-				if (res.changes > 0) updated++;
+				if (input.post.type && input.post.type.trim().length > 0) continue;
+				if (this.#updateEditedRow(agentId, input)) updated++;
 			}
 
 			for (const raw of params.deletedPosts) {
 				const delAt = raw.delete_at && raw.delete_at > 0 ? raw.delete_at : this.#now();
-				const updAt = Math.max(raw.update_at || 0, delAt);
-				const res = markDeleted.run(delAt, updAt, agentId, raw.id);
-				if (res.changes > 0) deleted++;
+				if (this.#deletePost(agentId, raw.id, delAt, raw)) deleted++;
 			}
 
 			const existing = this.getChannelCursor(agentId, channelId);
@@ -661,11 +731,12 @@ export class MailboxStore implements MailboxStoreApi {
 
 		const tx = this.#db.transaction(() => {
 			const updateAt = p.update_at || p.create_at;
+			const attachments = attachmentsFromPost(p);
 			const res = this.#db
 				.query(
 					`INSERT OR IGNORE INTO inbox
-					 (agent_id, post_id, channel_id, channel_name, root_id, user_id, username, is_bot, message, create_at, update_at, delete_at, status, delivery_id, delivered_at, acked_at)
-					 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL)`,
+					 (agent_id, post_id, channel_id, channel_name, root_id, user_id, username, is_bot, message, create_at, update_at, delete_at, status, delivery_id, delivered_at, acked_at, attachments_json)
+					 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?)`,
 				)
 				.run(
 					agentId,
@@ -681,7 +752,9 @@ export class MailboxStore implements MailboxStoreApi {
 					updateAt,
 					deleteAt,
 					status,
+					JSON.stringify(attachments),
 				);
+			if (res.changes > 0) this.#indexAttachments(agentId, p.id, attachments);
 
 			if (options.advanceCursor) {
 				const existing = this.getChannelCursor(agentId, p.channel_id);
@@ -712,33 +785,19 @@ export class MailboxStore implements MailboxStoreApi {
 	}
 
 	applyPostEdit(agentId: string, input: EnrichedInboxInput): boolean {
-		const p = input.post;
-		const updateAt = p.update_at || p.create_at;
-		const message = p.message ?? "";
-		const res = this.#db
-			.query(
-				`UPDATE inbox
-				 SET message = ?, update_at = ?, username = ?, is_bot = ?, channel_name = ?
-				 WHERE agent_id = ? AND post_id = ? AND status != 'deleted'
-				   AND (update_at < ? OR message != ?)`,
-			)
-			.run(message, updateAt, input.username, encodeIsBot(input.isBot), input.channelName, agentId, p.id, updateAt, message);
-		return res.changes > 0;
+		return this.#db.transaction(() => this.#updateEditedRow(agentId, input))();
 	}
 
-	applyPostDelete(agentId: string, postId: string, deleteAt: number): boolean {
+	applyPostDelete(agentId: string, postId: string, deleteAt: number, post?: MattermostPostRaw): boolean {
 		const ts = deleteAt > 0 ? deleteAt : this.#now();
-		const res = this.#db
-			.query(
-				`UPDATE inbox
-				 SET status = 'deleted',
-				     delete_at = ?,
-				     update_at = MAX(update_at, ?),
-				     delivery_id = CASE WHEN status = 'pending' THEN NULL ELSE delivery_id END
-				 WHERE agent_id = ? AND post_id = ? AND status != 'deleted'`,
-			)
-			.run(ts, ts, agentId, postId);
-		return res.changes > 0;
+		return this.#db.transaction(() => this.#deletePost(agentId, postId, ts, post))();
+	}
+
+	isPostDeleted(agentId: string, postId: string): boolean {
+		const row = this.#db
+			.query("SELECT 1 FROM inbox WHERE agent_id = ? AND post_id = ? AND status = 'deleted'")
+			.get(agentId, postId);
+		return row !== null;
 	}
 
 	/** Marks oldest excess `pending` rows beyond `maxPendingPerAgent` as `skipped` (NEVER deletes!). */
@@ -1332,6 +1391,26 @@ export class MailboxStore implements MailboxStoreApi {
 		return { postId: row.post_id, channelId: row.channel_id, rootId: row.root_id };
 	}
 
+	/** Locates a file through the mailbox post carrying it. */
+	getAttachmentMeta(agentId: string, fileId: string): StoredAttachment | null {
+		const row = this.#db
+			.query(
+				`SELECT i.post_id, i.channel_id, i.status, i.attachments_json FROM inbox_attachments a
+				 JOIN inbox i ON i.agent_id = a.agent_id AND i.post_id = a.post_id
+				 WHERE a.agent_id = ? AND a.file_id = ?`,
+			)
+			.get(agentId, fileId) as {
+			post_id: string;
+			channel_id: string;
+			status: InboxStatus;
+			attachments_json: string;
+		} | null;
+		if (!row) return null;
+		const meta = (JSON.parse(row.attachments_json) as AttachmentMeta[]).find(att => att.fileId === fileId);
+		if (!meta) return null;
+		return { ...meta, postId: row.post_id, channelId: row.channel_id, deleted: row.status === "deleted" };
+	}
+
 	setChannelPolicy(
 		agentId: string,
 		channelId: string,
@@ -1443,6 +1522,16 @@ export class MailboxStore implements MailboxStoreApi {
 				for (const row of stale) {
 					deleted += delOne.run(agentId, row.post_id).changes;
 				}
+			}
+
+			if (deleted > 0) {
+				this.#db
+					.query(
+						`DELETE FROM inbox_attachments
+						 WHERE agent_id = ?
+						   AND post_id NOT IN (SELECT post_id FROM inbox WHERE agent_id = ?)`,
+					)
+					.run(agentId, agentId);
 			}
 
 			this.#db

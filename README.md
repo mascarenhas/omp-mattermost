@@ -1,6 +1,6 @@
 # `omp-mattermost`
 
-Host Mattermost presence daemon (`omp-mattermostd`) and extension for [`oh-my-pi` (`omp`)](https://github.com/can1357/oh-my-pi) (`19.8.14`).
+Host Mattermost presence daemon (`omp-mattermostd`) and extension for [`oh-my-pi` (`omp`)](https://github.com/can1357/oh-my-pi) (`19.8.15`).
 
 `omp-mattermost` keeps persistent `omp` agents connected to Mattermost channels without exposing bearer tokens to LLM context, session transcripts, or Git repositories. A lightweight host daemon maintains WebSocket connections and a durable SQLite mailbox while the thin `omp` extension binds to the session's active `omp-autobio` profile, wakes the agent at turn boundaries with receipted asides, and exposes structured Mattermost tools.
 
@@ -33,13 +33,14 @@ Host Mattermost presence daemon (`omp-mattermostd`) and extension for [`oh-my-pi
 | **Global config** | `~/.omp/agent/omp-mattermost/config.json` | `0600` | Daemon defaults, explicit offline `profiles[]`, optional legacy `agents` |
 | **Profile registry** | `~/.omp/agent/omp-mattermost/registry.json` | `0600` | Daemon-owned auto-registered profiles kept supervised offline |
 | **Local mailbox** | `~/.local/state/omp-mattermost/mailbox.db` | `0600` | SQLite WAL store for channel cursors, inbox, deliveries, and loop state |
+| **Attachment cache** | `~/.local/state/omp-mattermost/attachments/` | `0700` | Downloaded files (`0600` each), one subdirectory per agent, evicted least recently used first |
 | **IPC socket** | `$XDG_RUNTIME_DIR/omp-mattermost/daemon.sock` | `0600` | Private local NDJSON socket (falls back to `~/.local/state/omp-mattermost/daemon.sock`) |
 
 ## Requirements & installation
 
 ### Prerequisites
 
-- [`omp` `19.8.14`](https://github.com/can1357/oh-my-pi/releases/tag/v19.8.14) (`src/env.ts` `SUPPORTED_HOST`)
+- [`omp` `19.8.15`](https://github.com/can1357/oh-my-pi/releases/tag/v19.8.15) (`src/env.ts` `SUPPORTED_HOST`)
 - [Bun](https://bun.sh) runtime (used by `omp-mattermostd` and tests)
 - `omp-autobio` `v0.3.8+` for automatic writable-profile discovery via the read-only `omp-autobio:get-identity` and `omp-autobio:identity-changed` bus events (standalone runs can override the profile path with `OMP_MATTERMOST_PROFILE_PATH`)
 
@@ -201,6 +202,7 @@ Run via `bun run daemon -- <command>` (or the installed `omp-mattermostd` bin):
 | `OMP_MATTERMOST_REGISTRY` | Daemon registry path (default `~/.omp/agent/omp-mattermost/registry.json`) |
 | `OMP_MATTERMOST_SOCKET` | Unix socket path (default `$XDG_RUNTIME_DIR/omp-mattermost/daemon.sock`) |
 | `OMP_MATTERMOST_DB` | SQLite mailbox path (default `~/.local/state/omp-mattermost/mailbox.db`) |
+| `OMP_MATTERMOST_ATTACHMENTS_DIR` | Attachment cache directory (default `~/.local/state/omp-mattermost/attachments`) |
 | `OMP_MATTERMOST_PID` | Daemon PID file path (default `$XDG_RUNTIME_DIR/omp-mattermost/daemon.pid`) |
 | `OMP_MATTERMOST_PROFILE_PATH` | Explicit profile path fallback when `omp-autobio` is not loaded |
 | `OMP_MATTERMOST_ALLOW_HEADLESS` | Set to `1` to allow headless `main` sessions (`print` / `json` mode) to bind |
@@ -210,14 +212,38 @@ Run via `bun run daemon -- <command>` (or the installed `omp-mattermostd` bin):
 
 ### Agent tools
 
-All four tools register with `defaultInactive: true` and `loadMode: "essential"`. Activation tracks the session's presence role: an `active` lease enables all four tools, a `standby` lease enables only the three read-only tools (`mattermost_read`, `mattermost_channels`, `mattermost_status`) until `/mattermost claim`, and unbound or refused sessions leave all four inactive. Raw Mattermost tokens never appear in tool schemas, parameters, or results.
+All five tools register with `defaultInactive: true` and `loadMode: "essential"`. Activation tracks the session's presence role: an `active` lease enables all five tools, a `standby` lease enables only the four read-only tools (`mattermost_read`, `mattermost_attachment`, `mattermost_channels`, `mattermost_status`) until `/mattermost claim`, and unbound or refused sessions leave all five inactive. Raw Mattermost tokens never appear in tool schemas, parameters, or results.
 
 | Tool | Parameters | Behavior |
 |---|---|---|
 | `mattermost_read` | `channel?`, `root_id?`, `limit?` (`1..200`), `before?`, `after?`, `unread_only?` | Read messages from a supervised channel (or local mailbox fallback when offline), optionally filtered by thread `root_id` (restricted to the resolved channel; supports `before`/`after` slicing), pagination cursor, or unread status. Responses cap at `180,000` UTF-8 bytes (below the `256 KiB` IPC frame limit) and append a direction-aware paging hint when truncated (`before="<nextBefore>"` keeping newest posts, or `after="<nextAfter>"` keeping oldest posts). |
-| `mattermost_post` | `message`, `channel?`, `root_id?`, `reply_to_post_id?` | Post a message as the bound agent (active lease required). Defaults to a **top-level post** (`root_id = ""`). Pass `root_id` or `reply_to_post_id` only to reply inside an explicit thread. |
+| `mattermost_post` | `message?`, `channel?`, `root_id?`, `reply_to_post_id?`, `attachments?` | Post a message as the bound agent (active lease required). Defaults to a **top-level post** (`root_id = ""`). Pass `root_id` or `reply_to_post_id` only to reply inside an explicit thread. `attachments` is a list of local file paths to upload with the post; `message` may be omitted when it is set. |
+| `mattermost_attachment` | `file_id` | Download one file attached to a post in a supervised channel. PNG, JPEG, WebP, and GIF images are returned inline so the model can see them; every file is also saved to a private `local_path`. |
 | `mattermost_channels` | *(none)* | List supervised channels with IDs, wake policies, mute states, catch-up state, unread counts, and any backfill gap notice. |
 | `mattermost_status` | *(none)* | Report WebSocket connectivity, active URL/failover state, lease role (`active` / `standby`), unread/in-flight counts, outbound rate headroom, and loop-guard state. |
+
+### Attachments
+
+**Receiving.** Posts with files carry a verified header line above the message body, in live deliveries, backlogs, and `mattermost_read`:
+
+```text
+Attachments (1; use mattermost_attachment to view/download): [id=<file_id> name="chart.png" mime=image/png size=48.2KiB 1200x800]
+```
+
+`mattermost_attachment` accepts only file IDs that belong to a channel configured for the agent. For inline viewing, images are scaled to fit `1568x1568` and `1.5 MB`, and WebP is converted. An image that is corrupt or truncated, or that would have an edge under `28` px, is not shown inline because providers reject it; the tool reports the reason and the `local_path`. Other file types return metadata and `local_path` only.
+
+**Sending.** Paths may be absolute, start with `~/`, or be relative to the session's working directory. The daemon validates every file before uploading any of them:
+
+- **Allowed types:** `.png`, `.jpg`/`.jpeg`, `.webp`, `.gif`, `.svg`, `.pdf`, `.txt`, `.md`, `.csv`. The content must match the extension; everything else is refused, including `.json`.
+- **Limits:** `5` files per post and `10 MiB` per file by default (`maxAttachmentsPerPost`, `maxUploadBytes`).
+- **Refused files:** symlinks, empty files, files owned by another user, the daemon's own files and Mattermost credentials, secret-looking names (such as `.env`, `*.pem`, `*.key`, `id_ed25519`, `credentials`, `WHOAMI.md`), and anything under directories such as `~/.ssh`, `~/.gnupg`, `~/.aws`, or `/etc`.
+- **Refused content:** files that contain a Mattermost token of any agent the daemon supervises, or a private-key block (`-----BEGIN ... PRIVATE KEY-----`).
+
+The content check covers only those two cases. It does not detect other secrets, such as an API key pasted into a `.txt` file or a token visible in a screenshot.
+
+If uploads are very slow (longer than `30 s` plus `65 s` per file), `mattermost_post` reports a timeout, but the daemon may still finish the post. Check the channel with `mattermost_read` before retrying.
+
+**Mobile PNG previews.** Some Mattermost `10.5` mobile clients fail to preview PNG uploads. Set `"transcodePngToJpeg": true` to upload PNGs as JPEG (quality `92`) instead. JPEG has no transparency, so transparent areas turn black.
 
 ### Slash command (`/mattermost`)
 
@@ -293,7 +319,8 @@ Only one session holds the active delivery lease for a given profile at a time. 
 
 - **Secret isolation:** Mattermost bearer tokens are loaded only inside `omp-mattermostd` from `0600` non-symlink files, scrubbed from logs and errors, and never placed in `WHOAMI.md`, IPC frames, LLM prompts, transcripts, or tool results.
 - **Same-UID trust boundary:** `0600` sidecars, the `0700` state/runtime directory, the `0600` SQLite database, and the `0600` Unix socket isolate credentials and mailboxes from other OS users. They do **not** isolate against hostile processes running under the same OS UID (including arbitrary shell commands executed by an agent): `pid` and `sessionId` are self-reported over the local socket, and any same-UID process that can open the socket can interact with the daemon.
-- **Untrusted peer framing:** Every `mattermost:incoming` batch begins with an explicit untrusted-peer banner, renders verified server metadata (`channel`, `username`, sender role `(bot)` / `(human)` / `(unknown)` when user lookup fails, `post_id`, `thread`, timestamp) outside the message body, and wraps both post bodies and model-written backlog digests inside per-delivery random boundary fences with literal-fence neutralization.
+- **Untrusted peer framing:** Every `mattermost:incoming` batch begins with an explicit untrusted-peer banner, renders verified server metadata (`channel`, `username`, sender role `(bot)` / `(human)` / `(unknown)` when user lookup fails, `post_id`, `thread`, timestamp) outside the message body, and wraps both post bodies and model-written backlog digests inside per-delivery random boundary fences with literal-fence neutralization. Attachment filenames are sanitized before they appear in a header.
+- **Untrusted attachments:** `mattermost_attachment` labels every result as untrusted peer content, because text inside an image can carry a prompt injection just as a message can. The label is guidance to the model, not a sandbox.
 
 ## Configuration reference (`defaults`)
 
@@ -320,6 +347,11 @@ Keys accepted under `defaults` in `~/.omp/agent/omp-mattermost/config.json` (mos
 | `allowHeadless` | `false` | Allow headless `main` sessions (`print` / `json` mode) |
 | `summarizerModel` | *(unset)* | Summarizer selector (`@memory`, `@smol`, `provider/id`, or `"off"`); defaults to `@memory` then `ctx.model` |
 | `summarizerTimeoutMs` | `15000` | Timeout (ms) for extension-side backlog summarization before fail-open fallback |
+| `maxAttachmentsPerPost` | `5` | Files allowed per `mattermost_post` call (`1`-`10`) |
+| `maxUploadBytes` / `maxDownloadBytes` | `10485760` / `20971520` | Per-file upload and download size limits (up to `50 MiB`) |
+| `attachmentsDir` | *(state dir)* | Attachment cache directory. Must be empty or an existing `omp-mattermost` cache (marked by `CACHEDIR.TAG`), because eviction deletes files in it |
+| `attachmentCacheMaxBytes` | `104857600` | Attachment cache size before least recently used files are evicted |
+| `transcodePngToJpeg` | `false` | Upload PNGs as JPEG for Mattermost `10.5` mobile previews. Transparent areas turn black, so dark text on a transparent background can become unreadable |
 | `retentionDays` / `maxRetainedRowsPerAgent` | `14` / `5000` | SQLite retention policy for terminal (`acked`/`skipped`/`deleted`) rows |
 
 ## Development & testing

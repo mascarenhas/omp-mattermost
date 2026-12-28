@@ -15,7 +15,9 @@ import {
 	type ChannelsOkData,
 	type DaemonDefaults,
 	type DeliveryBatch,
+	type DownloadFileOkData,
 	evaluateEligibility,
+	FILE_ID_RE,
 	type HelloOkData,
 	type HelloRequest,
 	type HeldOkData,
@@ -24,11 +26,13 @@ import {
 	type IpcErrorCode,
 	type IpcErrorPayload,
 	type IpcServerMessage,
+	isRecord,
 	type LeaseHolderInfo,
 	type NackOkData,
 	normalizeAgentKind,
 	type PingOkData,
 	type PolicyOkData,
+	type PostAttachmentInput,
 	type PostOkData,
 	type PullOkData,
 	type PullOverflowOkData,
@@ -84,7 +88,13 @@ export interface IpcAgentTarget {
 	onLeaseReleased(): void;
 	onPostAcked(): void;
 	onPostNacked?(): void;
-	post(params: { channel?: string; message: string; rootId?: string; replyToPostId?: string }): Promise<PostOkData>;
+	post(params: {
+		channel?: string;
+		message: string;
+		rootId?: string;
+		replyToPostId?: string;
+		attachments?: readonly PostAttachmentInput[];
+	}): Promise<PostOkData>;
 	reply(params: { postId: string; channel?: string; message: string }): Promise<PostOkData>;
 	read(params: {
 		channel?: string;
@@ -94,6 +104,7 @@ export interface IpcAgentTarget {
 		after?: string;
 		unreadOnly?: boolean;
 	}): Promise<ReadOkData>;
+	downloadFile(fileId: string): Promise<DownloadFileOkData>;
 	updatePolicy(params: {
 		channel?: string;
 		wake?: WakePolicy;
@@ -224,6 +235,20 @@ function parseReconcileRefs(raw: unknown): ReconcileDeliveryRef[] {
 		out.push({ deliveryId, postIds });
 	}
 	return out;
+}
+
+function parsePostAttachments(raw: unknown): PostAttachmentInput[] {
+	if (raw === undefined || raw === null) return [];
+	if (!Array.isArray(raw)) throw new IpcError("invalid_request", "post attachments must be an array");
+	return raw.map((item: unknown) => {
+		if (!isRecord(item) || typeof item.path !== "string" || !item.path.trim()) {
+			throw new IpcError("invalid_request", "each post attachment requires a non-empty path");
+		}
+		if (item.filename !== undefined && item.filename !== null && typeof item.filename !== "string") {
+			throw new IpcError("invalid_request", "post attachment filename must be a string");
+		}
+		return { path: item.path, ...(item.filename ? { filename: item.filename } : {}) };
+	});
 }
 
 export interface IpcServerOptions {
@@ -739,6 +764,8 @@ export class IpcServer {
 				return this.#handleReply(conn, req);
 			case "read":
 				return this.#handleRead(conn, req);
+			case "download_file":
+				return this.#handleDownloadFile(conn, req);
 			case "channels":
 				return this.#handleChannels(conn, req);
 			case "policy":
@@ -1132,14 +1159,16 @@ export class IpcServer {
 
 	async #handlePost(conn: ClientConn, req: Extract<IpcClientRequest, { type: "post" }>): Promise<PostOkData> {
 		const active = this.#requireActiveLease(conn, req.leaseId);
-		if (typeof req.message !== "string" || !req.message.trim()) {
-			throw new IpcError("invalid_request", "post requires a non-empty message");
+		const attachments = parsePostAttachments(req.attachments);
+		if (typeof req.message !== "string" || (!req.message.trim() && attachments.length === 0)) {
+			throw new IpcError("invalid_request", "post requires a non-empty message or at least one attachment");
 		}
 		const res = await active.target.post({
 			channel: req.channel,
 			message: req.message,
 			rootId: req.rootId,
 			replyToPostId: req.replyToPostId,
+			attachments,
 		});
 		this.notifyStatusUpdate(active.agentId);
 		return res;
@@ -1172,6 +1201,17 @@ export class IpcServer {
 			after: req.after,
 			unreadOnly: req.unreadOnly,
 		});
+	}
+
+	async #handleDownloadFile(
+		conn: ClientConn,
+		req: Extract<IpcClientRequest, { type: "download_file" }>,
+	): Promise<DownloadFileOkData> {
+		if (typeof req.fileId !== "string" || !FILE_ID_RE.test(req.fileId)) {
+			throw new IpcError("invalid_request", "download_file requires a valid Mattermost fileId");
+		}
+		const { target } = this.#resolveReadOnlyTarget(conn, req.leaseId, req.profilePath);
+		return target.downloadFile(req.fileId);
 	}
 
 	#handleChannels(conn: ClientConn, req: Extract<IpcClientRequest, { type: "channels" }>): ChannelsOkData {

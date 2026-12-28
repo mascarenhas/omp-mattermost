@@ -19,7 +19,7 @@
 //   `message_end` fired, the session is idle, and the entry is still absent).
 // - M5: Server metadata sits outside untrusted post bodies, which are fenced with a per-delivery
 //   random boundary token (neutralizing literal occurrences) under an explicit untrusted-peer banner.
-// - M6: `agentKind` is `"main" | "sub"` (matching `omp 19.8.14` & `omp-autobio v0.3.8`).
+// - M6: `agentKind` is `"main" | "sub"` (matching `omp 19.8.15` & `omp-autobio v0.3.8`).
 //   Eligibility precedence is enforced identically on extension and daemon via `evaluateEligibility`.
 // - M7: Same-UID local trust boundary (`0600` socket + `0700` dir + `0600` sidecars protect against
 //   cross-user access and LLM/provider/git token leaks, not hostile same-UID local impersonation).
@@ -34,7 +34,7 @@ import type { IPC_PROTOCOL_VERSION } from "./env.ts";
 // omp-autobio v0.3.8 Identity Bus Contract (zero secrets)
 // ============================================================================
 
-/** Matches `omp 19.8.14` `ExtensionAgentIdentity.kind` and `omp-autobio v0.3.8`. */
+/** Matches `omp 19.8.15` `ExtensionAgentIdentity.kind` and `omp-autobio v0.3.8`. */
 export type AgentKind = "main" | "sub";
 
 export type SessionMode = "tui" | "rpc" | "json" | "print";
@@ -142,6 +142,7 @@ export type LeasePolicy = "standby" | "reject";
 export interface DaemonDefaults {
 	socketPath?: string;
 	dbPath?: string;
+	attachmentsDir?: string;
 	registryPath?: string;
 	pidPath?: string;
 	/** Default channel wake policy (M8: "mentions", with "all" explicit opt-in). */
@@ -202,6 +203,16 @@ export interface DaemonDefaults {
 	ipcPongTimeoutMs: number;
 	/** Max pages fetched during backward `before` backfill recovery before recording a bounded gap. */
 	maxBackfillBackwardPages: number;
+	/** Max file attachments allowed per outbound `mattermost_post` call (1..10). */
+	maxAttachmentsPerPost: number;
+	/** Max byte size per uploaded attachment file. */
+	maxUploadBytes: number;
+	/** Max byte size per downloaded attachment file. */
+	maxDownloadBytes: number;
+	/** Total byte budget for the daemon's private 0700 attachment cache before LRU eviction. */
+	attachmentCacheMaxBytes: number;
+	/** Optional workaround for Mattermost 10.5 mobile PNG preview MIME bugs: transcode uploaded PNGs to JPEG (92 quality). */
+	transcodePngToJpeg: boolean;
 }
 
 export const DEFAULT_DAEMON_DEFAULTS: Readonly<DaemonDefaults> = Object.freeze({
@@ -235,6 +246,11 @@ export const DEFAULT_DAEMON_DEFAULTS: Readonly<DaemonDefaults> = Object.freeze({
 	ipcHeartbeatMs: 30_000,
 	ipcPongTimeoutMs: 15_000,
 	maxBackfillBackwardPages: 25,
+	maxAttachmentsPerPost: 5,
+	maxUploadBytes: 10 * 1024 * 1024,
+	maxDownloadBytes: 20 * 1024 * 1024,
+	attachmentCacheMaxBytes: 100 * 1024 * 1024,
+	transcodePngToJpeg: false,
 });
 
 export interface ChannelConfigInput {
@@ -291,6 +307,10 @@ export interface SidecarJsonConfig {
 	autoOutboundWindowMs?: number;
 	coalesceQuietMs?: number;
 	coalesceMaxMs?: number;
+	maxAttachmentsPerPost?: number;
+	maxUploadBytes?: number;
+	maxDownloadBytes?: number;
+	transcodePngToJpeg?: boolean;
 }
 
 export interface LegacyAgentOverride extends SidecarJsonConfig {
@@ -343,6 +363,8 @@ export interface ResolvedAgentConfig {
 	teamId?: string;
 	channels: ResolvedChannelConfig[];
 	defaults: DaemonDefaults;
+	/** Canonical paths to this agent's secret/sidecar files (never allowed for outbound upload). */
+	sensitivePaths?: string[];
 }
 
 // ============================================================================
@@ -367,6 +389,35 @@ export interface BackfillGap {
 	highWaterCreateAt?: number;
 }
 
+/** Compact Mattermost v4 file metadata (intentionally omits large `mini_preview` base64 thumbnails). */
+export interface MattermostFileInfoRaw {
+	id: string;
+	user_id?: string;
+	post_id?: string;
+	channel_id?: string;
+	create_at?: number;
+	update_at?: number;
+	delete_at?: number;
+	name: string;
+	extension?: string;
+	size: number;
+	mime_type: string;
+	width?: number;
+	height?: number;
+	has_preview_image?: boolean;
+}
+
+/** Normalized attachment metadata persisted in SQLite and surfaced in verified post headers. */
+export interface AttachmentMeta {
+	fileId: string;
+	name: string;
+	mimeType: string;
+	size: number;
+	width?: number;
+	height?: number;
+	extension?: string;
+}
+
 export interface MattermostPostRaw {
 	id: string;
 	create_at: number;
@@ -377,6 +428,10 @@ export interface MattermostPostRaw {
 	root_id?: string;
 	message?: string;
 	type?: string;
+	file_ids?: string[];
+	metadata?: {
+		files?: MattermostFileInfoRaw[];
+	};
 }
 
 export interface DeliveryPost {
@@ -393,6 +448,8 @@ export interface DeliveryPost {
 	truncated: boolean;
 	createAt: number;
 	updateAt: number;
+	/** Present only when the post has one or more file attachments. */
+	attachments?: AttachmentMeta[];
 }
 
 export interface DeliveryOverflowMeta {
@@ -508,6 +565,9 @@ export type IpcErrorCode =
 	| "lease_held"
 	| "invalid_lease"
 	| "channel_not_found"
+	| "file_not_found"
+	| "file_too_large"
+	| "file_rejected"
 	| "rate_limited"
 	| "upstream_error"
 	| "internal_error";
@@ -581,6 +641,13 @@ export interface HeldRequest {
 	deliveryId: string;
 }
 
+export interface PostAttachmentInput {
+	/** Resolved absolute local path to a regular file owned by the current UID (non-symlink). */
+	path: string;
+	/** Optional display filename override (sanitized by daemon). */
+	filename?: string;
+}
+
 export interface PostRequest {
 	id: string;
 	type: "post";
@@ -591,6 +658,17 @@ export interface PostRequest {
 	rootId?: string;
 	/** Optional post ID to reply to (daemon resolves its `root_id || post_id`). */
 	replyToPostId?: string;
+	/** Optional local files to upload via `/api/v4/files` and attach to this post. */
+	attachments?: PostAttachmentInput[];
+}
+
+export interface DownloadFileRequest {
+	id: string;
+	type: "download_file";
+	leaseId?: string;
+	profilePath?: string;
+	/** Mattermost file ID (must match `FILE_ID_RE` and belong to a configured channel for this agent). */
+	fileId: string;
 }
 
 export interface ReplyRequest {
@@ -672,6 +750,7 @@ export type IpcClientRequest =
 	| PostRequest
 	| ReplyRequest
 	| ReadRequest
+	| DownloadFileRequest
 	| ChannelsRequest
 	| PolicyRequest
 	| ReconnectRequest
@@ -732,6 +811,27 @@ export interface PostOkData {
 	rootId: string;
 	createAt: number;
 	loopBreakerTripped: boolean;
+	/** Present when one or more attachments were uploaded with the post. */
+	attachments?: AttachmentMeta[];
+}
+
+export interface DownloadFileOkData {
+	fileId: string;
+	postId?: string;
+	channelId: string;
+	channelName: string;
+	name: string;
+	/** Server-reported MIME type. */
+	mimeType: string;
+	/** Magic-byte verified MIME type (falls back to `mimeType` for unrecognized non-images). */
+	detectedMimeType: string;
+	size: number;
+	width?: number;
+	height?: number;
+	/** Daemon-managed `0600` regular file inside the private `0700` attachments cache directory. */
+	localPath: string;
+	sha256: string;
+	cached: boolean;
 }
 
 export interface ReadOkData {
@@ -833,9 +933,49 @@ export function formatSenderRole(isBot: boolean | null | undefined): "bot" | "hu
 	return "unknown";
 }
 
+/** Strict Mattermost file ID pattern (rejects path traversal, slashes, dots, whitespace). */
+export const FILE_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
+
 /** Neutralizes any literal occurrence of the delivery boundary token inside untrusted message bodies. */
 export function sanitizeForBoundary(text: string, boundary: string): string {
 	return text.replaceAll(boundary, `[redacted-boundary]`);
+}
+
+/**
+ * M5: Sanitizes an untrusted peer attachment filename before rendering it in an outer header.
+ * Strips control chars/newlines, header delimiters, quotes, and any boundary token.
+ */
+export function sanitizeAttachmentName(rawName: string, boundary?: string): string {
+	let cleaned = rawName
+		.replace(/[\r\n\t\x00-\x1f\x7f]+/g, " ")
+		.replace(/[\[\]|"`]/g, "_")
+		.replace(/\s+/g, " ")
+		.trim();
+	if (boundary) cleaned = sanitizeForBoundary(cleaned, boundary);
+	if (cleaned.length > 120) cleaned = `${cleaned.slice(0, 117)}...`;
+	return cleaned || "attachment";
+}
+
+export function formatByteSize(bytes: number): string {
+	if (!Number.isFinite(bytes) || bytes < 0) return "0B";
+	if (bytes < 1024) return `${Math.floor(bytes)}B`;
+	if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)}KiB`;
+	return `${(bytes / (1024 * 1024)).toFixed(2)}MiB`;
+}
+
+/** Renders a verified `Attachments:` header line for a post (returns null when empty). */
+export function formatAttachmentsLine(attachments: readonly AttachmentMeta[] | undefined, boundary?: string): string | null {
+	if (!attachments || attachments.length === 0) return null;
+	const parts = attachments.map(att => {
+		const safeName = sanitizeAttachmentName(att.name, boundary);
+		const safeMime = sanitizeAttachmentName(att.mimeType || "application/octet-stream", boundary);
+		const dims =
+			typeof att.width === "number" && att.width > 0 && typeof att.height === "number" && att.height > 0
+				? ` ${Math.floor(att.width)}x${Math.floor(att.height)}`
+				: "";
+		return `[id=${att.fileId} name="${safeName}" mime=${safeMime} size=${formatByteSize(att.size)}${dims}]`;
+	});
+	return `Attachments (${attachments.length}; use mattermost_attachment to view/download): ${parts.join(" ")}`;
 }
 
 function formatUtcTimestamp(ms: number): string {
@@ -872,9 +1012,11 @@ function renderPostBlock(
 				: `thread root=${post.rootId}`;
 	const truncNote = post.truncated ? " [truncated; use mattermost_read for full post]" : "";
 	const prefix = tagPrefix ? `${tagPrefix} ` : "";
+	const attLine = formatAttachmentsLine(post.attachments, boundary);
 	return [
 		"",
 		`${prefix}Post #${post.channelName} | id=${post.postId} | ${threadPart} | from=${post.username} (${senderRole}) | at=${formatUtcTimestamp(post.createAt)}${truncNote}`,
+		...(attLine ? [attLine] : []),
 		openFence,
 		sanitizeForBoundary(post.message, boundary),
 		closeFence,

@@ -15,7 +15,13 @@ import {
 import type { ExtensionContext, Settings } from "@oh-my-pi/pi-coding-agent";
 import { lookup } from "@oh-my-pi/pi-coding-agent/config/registry";
 import { findScopedSettings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { type DeliveryPost, formatSenderRole, isRecord, sanitizeForBoundary } from "../protocol.ts";
+import {
+	type DeliveryPost,
+	formatAttachmentsLine,
+	formatSenderRole,
+	isRecord,
+	sanitizeForBoundary,
+} from "../protocol.ts";
 
 export type CompleteFn = (model: Model, context: Context, options?: SimpleStreamOptions) => Promise<AssistantMessage>;
 
@@ -262,6 +268,8 @@ export function buildOverflowSummaryPrompt(
 		lines.push(
 			`Post #${post.channelName} | id=${post.postId} | ${threadPart} | from=${post.username} (${senderRole}) | at=${formatUtcTimestamp(post.createAt)}`,
 		);
+		const attachmentsLine = formatAttachmentsLine(post.attachments, boundary);
+		if (attachmentsLine) lines.push(attachmentsLine);
 		lines.push(openFence);
 		lines.push(sanitizeForBoundary(post.message, boundary));
 		lines.push(closeFence);

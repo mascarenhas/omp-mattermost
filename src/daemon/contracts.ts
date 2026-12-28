@@ -2,10 +2,12 @@
 // and Slice 2 (policy, ipc, supervisor, main) so both slices compile against identical interfaces.
 
 import type {
+	AttachmentMeta,
 	BackfillGap,
 	DaemonDefaults,
 	DeliveryBatch,
 	DeliveryPost,
+	MattermostFileInfoRaw,
 	MattermostPostRaw,
 	PullOverflowOkData,
 	ReconcileDeliveryRef,
@@ -112,7 +114,25 @@ export interface MattermostClientApi {
 	getPostsBefore(channelId: string, beforePostId: string, perPage?: number): Promise<MattermostPostRaw[]>;
 	getPostsSince(channelId: string, sinceMs: number): Promise<MattermostPostRaw[]>;
 	getThread(rootId: string): Promise<MattermostPostRaw[]>;
-	createPost(channelId: string, message: string, rootId?: string, pendingPostId?: string): Promise<MattermostPostRaw>;
+	createPost(
+		channelId: string,
+		message: string,
+		rootId?: string,
+		pendingPostId?: string,
+		fileIds?: readonly string[],
+	): Promise<MattermostPostRaw>;
+	/** Returns null when the file is missing (400/404). */
+	getFileInfo(fileId: string): Promise<MattermostFileInfoRaw | null>;
+	/** Returns [] when the post is missing (400/404). */
+	getPostFilesInfo(postId: string): Promise<MattermostFileInfoRaw[]>;
+	uploadFile(
+		channelId: string,
+		filename: string,
+		bytes: Uint8Array<ArrayBuffer>,
+		mimeType: string,
+	): Promise<MattermostFileInfoRaw>;
+	/** Streams the original file, aborting with `MattermostFileTooLargeError` past `maxBytes`. */
+	downloadFile(fileId: string, maxBytes: number): Promise<Buffer>;
 	/** C1/M3 backfill: `after` paging + missing-anchor probe + separate `since` pass + bounded `before` recovery. */
 	fetchChannelBackfill(
 		channelId: string,
@@ -134,6 +154,14 @@ export interface EnrichedInboxInput {
 	username: string;
 	isBot: boolean | null;
 	boardRootId?: string;
+}
+
+/** Attachment metadata plus the mailbox post it belongs to. */
+export interface StoredAttachment extends AttachmentMeta {
+	postId: string;
+	channelId: string;
+	/** True when that post has been deleted, so the file must no longer be served. */
+	deleted: boolean;
 }
 
 export interface SnapshotBatchOptions {
@@ -192,7 +220,12 @@ export interface MailboxStoreApi {
 		},
 	): { inserted: boolean; status: "pending" | "skipped" | "deleted" };
 	applyPostEdit(agentId: string, input: EnrichedInboxInput): boolean;
-	applyPostDelete(agentId: string, postId: string, deleteAt: number): boolean;
+	/**
+	 * Returns whether a live row was deleted. For a post not stored yet, passing `post` records a
+	 * content-free `deleted` row, so an insert still in progress cannot bring the post back.
+	 */
+	applyPostDelete(agentId: string, postId: string, deleteAt: number, post?: MattermostPostRaw): boolean;
+	isPostDeleted(agentId: string, postId: string): boolean;
 	/** Marks oldest excess `pending` rows beyond `maxPendingPerAgent` as `skipped` (never deletes!) and returns overflow count. */
 	enforcePendingCap(agentId: string, maxPendingPerAgent: number): number;
 	getOverflowTruncatedCount(agentId: string): number;
@@ -227,6 +260,7 @@ export interface MailboxStoreApi {
 		options?: { rootId?: string; limit?: number; before?: string; after?: string; unreadOnly?: boolean; boardRootId?: string },
 	): DeliveryPost[];
 	getPostById(agentId: string, postId: string): { postId: string; channelId: string; rootId: string } | null;
+	getAttachmentMeta(agentId: string, fileId: string): StoredAttachment | null;
 	setChannelPolicy(
 		agentId: string,
 		channelId: string,

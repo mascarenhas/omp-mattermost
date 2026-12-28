@@ -1,7 +1,7 @@
 import { homedir } from "node:os";
 import { join } from "node:path";
 
-export const SUPPORTED_HOST: readonly string[] = ["19.8.14"];
+export const SUPPORTED_HOST: readonly string[] = ["19.8.15"];
 
 export const EXTENSION_NAME = "omp-mattermost";
 export const DAEMON_NAME = "omp-mattermostd";
@@ -20,6 +20,7 @@ export const CONFIG_PATH_ENV = "OMP_MATTERMOST_CONFIG";
 export const REGISTRY_PATH_ENV = "OMP_MATTERMOST_REGISTRY";
 export const SOCKET_PATH_ENV = "OMP_MATTERMOST_SOCKET";
 export const DB_PATH_ENV = "OMP_MATTERMOST_DB";
+export const ATTACHMENTS_DIR_ENV = "OMP_MATTERMOST_ATTACHMENTS_DIR";
 export const PID_PATH_ENV = "OMP_MATTERMOST_PID";
 export const PROFILE_PATH_ENV = "OMP_MATTERMOST_PROFILE_PATH";
 export const ALLOW_HEADLESS_ENV = "OMP_MATTERMOST_ALLOW_HEADLESS";
@@ -31,6 +32,7 @@ export const SIDECAR_ENV_FILENAME = "mattermost.env";
 export const OWNED_TOOL_NAMES = [
 	"mattermost_read",
 	"mattermost_post",
+	"mattermost_attachment",
 	"mattermost_channels",
 	"mattermost_status",
 ] as const;
@@ -70,6 +72,10 @@ export function resolveDefaultSocketPath(env: Record<string, string | undefined>
 
 export function resolveDefaultDbPath(env: Record<string, string | undefined> = process.env): string {
 	return env[DB_PATH_ENV]?.trim() || join(resolveStateDir(env), "mailbox.db");
+}
+
+export function resolveDefaultAttachmentsDir(env: Record<string, string | undefined> = process.env): string {
+	return env[ATTACHMENTS_DIR_ENV]?.trim() || join(resolveStateDir(env), "attachments");
 }
 
 export function resolveDefaultPidPath(env: Record<string, string | undefined> = process.env): string {

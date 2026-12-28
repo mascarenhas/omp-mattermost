@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, test } from "bun:test";
 import { chmodSync, lstatSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -40,6 +41,8 @@ function makeInput(
 			root_id: overrides.root_id ?? "",
 			message: overrides.message ?? `post ${id}`,
 			type: overrides.type ?? "",
+			...(overrides.file_ids ? { file_ids: overrides.file_ids } : {}),
+			...(overrides.metadata ? { metadata: overrides.metadata } : {}),
 		},
 		channelName: overrides.channelName ?? "mural",
 		username: overrides.username ?? "codex",
@@ -61,6 +64,203 @@ afterEach(() => {
 		const dir = tempDirs.pop()!;
 		rmSync(dir, { recursive: true, force: true });
 	}
+});
+
+const LIVE = { selfUserId: "u-vega", wakeEligible: true, advanceCursor: true };
+
+function withFile(fileId: string, name = `${fileId}.png`): Pick<MattermostPostRaw, "file_ids" | "metadata"> {
+	return {
+		file_ids: [fileId],
+		metadata: { files: [{ id: fileId, name, size: 42, mime_type: "image/png", width: 8, height: 6 }] },
+	};
+}
+
+describe("MailboxStore attachments", () => {
+	test("migrates a v0.1.0 mailbox in place, keeping its rows, and reopens idempotently", () => {
+		const dbPath = join(makeTempDir(), "mailbox.db");
+		const old = new Database(dbPath, { create: true });
+		old.exec(`
+			CREATE TABLE inbox (
+				agent_id TEXT NOT NULL,
+				post_id TEXT NOT NULL,
+				channel_id TEXT NOT NULL,
+				channel_name TEXT NOT NULL,
+				root_id TEXT NOT NULL DEFAULT '',
+				user_id TEXT NOT NULL,
+				username TEXT NOT NULL,
+				is_bot INTEGER NOT NULL DEFAULT 0,
+				message TEXT NOT NULL DEFAULT '',
+				create_at INTEGER NOT NULL,
+				update_at INTEGER NOT NULL,
+				delete_at INTEGER NOT NULL DEFAULT 0,
+				status TEXT NOT NULL CHECK (status IN ('pending', 'in_flight', 'acked', 'skipped', 'deleted')),
+				delivery_id TEXT,
+				delivered_at INTEGER,
+				acked_at INTEGER,
+				PRIMARY KEY (agent_id, post_id)
+			);
+			INSERT INTO inbox (agent_id, post_id, channel_id, channel_name, user_id, username, message, create_at, update_at, status)
+			VALUES ('vega', 'p-old', 'ch-1', 'mural', 'u-peer', 'codex', 'before upgrade', 1000, 1000, 'pending');
+		`);
+		old.close();
+
+		new MailboxStore(dbPath).close();
+		const store = new MailboxStore(dbPath);
+		try {
+			const [migrated] = store.readPosts("vega", "ch-1");
+			expect(migrated!.message).toBe("before upgrade");
+			expect(migrated!.attachments).toBeUndefined();
+			expect(store.getCounts("vega")).toEqual({ pending: 1, inFlight: 0 });
+
+			// A later sync of the same post fills in the attachment v0.1.0 never recorded.
+			expect(store.applyPostEdit("vega", makeInput("p-old", 1_000, { message: "before upgrade", ...withFile("f-old") }))).toBe(true);
+			expect(store.getAttachmentMeta("vega", "f-old")?.postId).toBe("p-old");
+		} finally {
+			store.close();
+		}
+	});
+
+	test("persists attachments from seed, backfill, and live ingest into reads and delivery batches", () => {
+		const store = new MailboxStore(":memory:");
+		try {
+			store.seedChannelCursor("vega", "ch-1", [makeInput("p-seed", 1_000, withFile("f-seed"))]);
+			store.commitBackfillTransaction("vega", "ch-1", {
+				newPosts: [makeInput("p-back", 2_000, withFile("f-back"))],
+				editedPosts: [],
+				deletedPosts: [],
+				selfUserId: "u-vega",
+				channelConfig: CH_MURAL,
+				agentUsername: "vega",
+				shouldWake: () => true,
+				nextLastPostId: "p-back",
+				nextLastCreateAt: 2_000,
+				nextLastUpdateAt: 2_000,
+				gap: null,
+			});
+			store.ingestLivePost("vega", makeInput("p-live", 3_000, withFile("f-live")), LIVE);
+			store.ingestLivePost("vega", makeInput("p-plain", 4_000), LIVE);
+
+			const read = store.readPosts("vega", "ch-1");
+			expect(read.map(p => p.attachments?.map(a => a.fileId))).toEqual([["f-seed"], ["f-back"], ["f-live"], undefined]);
+			expect(read[2]!.attachments).toEqual([
+				{ fileId: "f-live", name: "f-live.png", mimeType: "image/png", size: 42, width: 8, height: 6 },
+			]);
+
+			const batch = store.snapshotDeliveryBatch("vega", {
+				reason: "live",
+				defaults: DEFAULT_DAEMON_DEFAULTS,
+				agentUsername: "vega",
+				channels: [CH_MURAL],
+			});
+			expect(batch!.posts.map(p => p.attachments?.[0]?.fileId)).toEqual(["f-back", "f-live", undefined]);
+
+			expect(store.getAttachmentMeta("vega", "f-live")).toMatchObject({ postId: "p-live", channelId: "ch-1", size: 42 });
+			expect(store.getAttachmentMeta("other-agent", "f-live")).toBeNull();
+		} finally {
+			store.close();
+		}
+	});
+
+	test("edits replace attachments, keep known details for bare ids, and clear them only when told to", () => {
+		const store = new MailboxStore(":memory:");
+		try {
+			store.ingestLivePost("vega", makeInput("p1", 1_000, withFile("f1", "plot.png")), LIVE);
+			const current = () => store.readPosts("vega", "ch-1")[0]!.attachments?.map(a => a.name);
+
+			store.applyPostEdit("vega", makeInput("p1", 1_000, { update_at: 2_000, message: "text-only payload" }));
+			expect(current()).toEqual(["plot.png"]);
+
+			store.applyPostEdit("vega", makeInput("p1", 1_000, { update_at: 3_000, file_ids: ["f1", "f2"] }));
+			expect(current()).toEqual(["plot.png", "attachment"]);
+
+			store.applyPostEdit("vega", makeInput("p1", 1_000, { update_at: 4_000, file_ids: ["f2"] }));
+			expect(store.getAttachmentMeta("vega", "f1")).toBeNull();
+			expect(store.getAttachmentMeta("vega", "f2")?.postId).toBe("p1");
+
+			store.applyPostEdit("vega", makeInput("p1", 1_000, { update_at: 5_000, file_ids: [] }));
+			expect(current()).toBeUndefined();
+		} finally {
+			store.close();
+		}
+	});
+
+	test("a late older edit never rolls back a newer one, while an equal-timestamp sync may add details", () => {
+		const store = new MailboxStore(":memory:");
+		try {
+			store.ingestLivePost("vega", makeInput("p1", 1_000, { message: "same", file_ids: ["f1"] }), LIVE);
+			const edit = (updateAt: number, extra: Partial<MattermostPostRaw>) =>
+				store.applyPostEdit("vega", makeInput("p1", 1_000, { message: "same", update_at: updateAt, ...extra }));
+
+			expect(edit(3_000, { file_ids: ["f3"] })).toBe(true);
+			expect(edit(2_000, { file_ids: ["f2"], message: "stale" })).toBe(false);
+			expect(store.readPosts("vega", "ch-1")[0]).toMatchObject({
+				message: "same",
+				updateAt: 3_000,
+				attachments: [{ fileId: "f3", name: "attachment" }],
+			});
+			expect(store.getAttachmentMeta("vega", "f3")).not.toBeNull();
+			expect(store.getAttachmentMeta("vega", "f2")).toBeNull();
+
+			expect(edit(3_000, withFile("f3", "plot.png"))).toBe(true);
+			expect(store.getAttachmentMeta("vega", "f3")?.name).toBe("plot.png");
+			expect(edit(3_000, withFile("f3", "plot.png"))).toBe(false);
+		} finally {
+			store.close();
+		}
+	});
+
+	test("a delete seen before its post blocks later live, seed, and backfill inserts without storing content", () => {
+		const store = new MailboxStore(":memory:");
+		try {
+			const ids = ["p-live", "p-seed", "p-back"];
+			const inputs = ids.map((id, i) => makeInput(id, 1_000 + i, { message: "secret", ...withFile(`f-${id}`) }));
+			for (const { post } of inputs) {
+				expect(store.applyPostDelete("vega", post.id, 2_000, post)).toBe(false);
+				expect(store.isPostDeleted("vega", post.id)).toBe(true);
+			}
+			expect(store.isPostDeleted("vega", "p-unknown")).toBe(false);
+
+			expect(store.ingestLivePost("vega", inputs[0]!, LIVE).inserted).toBe(false);
+			store.seedChannelCursor("vega", "ch-1", [inputs[1]!]);
+			store.commitBackfillTransaction("vega", "ch-1", {
+				newPosts: [inputs[2]!],
+				editedPosts: [],
+				deletedPosts: [],
+				selfUserId: "u-vega",
+				channelConfig: CH_MURAL,
+				agentUsername: "vega",
+				shouldWake: () => true,
+				nextLastPostId: "p-back",
+				nextLastCreateAt: 1_002,
+				nextLastUpdateAt: 1_002,
+				gap: null,
+			});
+			expect(store.readPosts("vega", "ch-1")).toEqual([]);
+			expect(store.getCounts("vega")).toEqual({ pending: 0, inFlight: 0 });
+			for (const id of ids) expect(store.getAttachmentMeta("vega", `f-${id}`)).toBeNull();
+		} finally {
+			store.close();
+		}
+	});
+
+	test("files of deleted posts are flagged, and pruned posts take their files with them", () => {
+		const store = new MailboxStore(":memory:");
+		try {
+			store.seedChannelCursor("vega", "ch-1", [
+				makeInput("p-old", 1_000, withFile("f-old")),
+				makeInput("p-new", 2_000, withFile("f-new")),
+			]);
+			store.ingestLivePost("vega", makeInput("p-gone", 3_000, withFile("f-gone")), LIVE);
+			store.applyPostDelete("vega", "p-gone", 3_500);
+			expect(store.getAttachmentMeta("vega", "f-gone")?.deleted).toBe(true);
+
+			store.pruneRetention("vega", 36_500, 2);
+			expect(store.getAttachmentMeta("vega", "f-old")).toBeNull();
+			expect(store.getAttachmentMeta("vega", "f-new")).toMatchObject({ postId: "p-new", deleted: false });
+		} finally {
+			store.close();
+		}
+	});
 });
 
 describe("MailboxStore permissions, seeding, legacy cursor, & M2 backfill", () => {
