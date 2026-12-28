@@ -48,6 +48,7 @@ import {
 	type GetIdentityEventPayload,
 	type HelloOkData,
 	isRecord,
+	isVerifiedOperatorUser,
 	type LeaseHolderInfo,
 	type LeaseRevokedEvent,
 	normalizeAgentKind,
@@ -1279,7 +1280,11 @@ export class MattermostRuntime {
 				return;
 			}
 
-			const formatted = formatDeliveryBatch(batch, {
+			// Re-evaluate operator flags against the latest daemon status snapshot right before
+			// formatting so a SIGHUP revocation arriving while backlog preparation was paused
+			// never grants stale `(operator)` authority.
+			const effectiveBatch = this.#applyCurrentOperatorPolicy(batch);
+			const formatted = formatDeliveryBatch(effectiveBatch, {
 				overflowSummary,
 				summarized,
 				summarizedCount,
@@ -1357,6 +1362,24 @@ export class MattermostRuntime {
 		}
 
 		return { posts };
+	}
+
+	#applyCurrentOperatorPolicy(batch: DeliveryBatch): DeliveryBatch {
+		const status = this.#statusSnapshot;
+		if (!status) return batch;
+		const currentOperatorIds = status.operatorUserIds ?? [];
+		const reconcilePost = (post: DeliveryPost): DeliveryPost => {
+			const allowed = !post.truncated && isVerifiedOperatorUser(post.userId, post.isBot, currentOperatorIds);
+			if (allowed === Boolean(post.isOperator)) return post;
+			if (allowed) return { ...post, isOperator: true };
+			const { isOperator: _revoked, ...rest } = post;
+			return rest;
+		};
+		return {
+			...batch,
+			posts: batch.posts.map(reconcilePost),
+			...(batch.preservedMentions ? { preservedMentions: batch.preservedMentions.map(reconcilePost) } : {}),
+		};
 	}
 
 	#isSameDeliveryContext(tracked: TrackedDelivery, capturedGen: number, capturedSessionId: string): boolean {

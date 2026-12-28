@@ -5,6 +5,7 @@ import {
 	MattermostClient,
 	MattermostFileTooLargeError,
 	MattermostHttpError,
+	parseMattermostUser,
 	type TimerAdapter,
 	type TimerHandle,
 	type WebSocketLike,
@@ -819,5 +820,89 @@ describe("MattermostClient WebSocket handshake, events, heartbeat & failover rec
 		expect(attempt2.nextLastPostId).toBe("m_11");
 		const recoveredIds = new Set(["m_11", ...attempt1.newPosts.map(p => p.id), ...attempt2.newPosts.map(p => p.id)]);
 		expect(recoveredIds.size).toBe(12);
+	});
+
+	test("parseMattermostUser and getUser fail closed on malformed/mismatched records while accepting real Go omitempty human records", async () => {
+		// Explicit booleans
+		expect(parseMattermostUser({ id: "u-1", username: "alice", is_bot: false }, "u-1")).toEqual({
+			id: "u-1",
+			username: "alice",
+			isBot: false,
+		});
+		expect(parseMattermostUser({ id: "u-2", username: "bot1", is_bot: true }, "u-2")).toEqual({
+			id: "u-2",
+			username: "bot1",
+			isBot: true,
+		});
+		// Valid Mattermost handles with leading/trailing underscores or remote colons stay verbatim for routing/mentions.
+		expect(parseMattermostUser({ id: "u-3", username: "ops_", is_bot: false }, "u-3")).toEqual({
+			id: "u-3",
+			username: "ops_",
+			isBot: false,
+		});
+		expect(parseMattermostUser({ id: "u-4", username: "_ops_", is_bot: true }, "u-4")).toEqual({
+			id: "u-4",
+			username: "_ops_",
+			isBot: true,
+		});
+		expect(parseMattermostUser({ id: "u-5", username: "remote:alice", is_bot: false }, "u-5")).toEqual({
+			id: "u-5",
+			username: "remote:alice",
+			isBot: false,
+		});
+		// Real Mattermost Go `json:"is_bot,omitempty"` human record (omits `is_bot` when false)
+		expect(
+			parseMattermostUser(
+				{
+					id: "u-human",
+					username: "realhuman",
+					roles: "system_admin system_user",
+					create_at: 1_700_000_000_000,
+					delete_at: 0,
+				},
+				"u-human",
+			),
+		).toEqual({
+			id: "u-human",
+			username: "realhuman",
+			isBot: false,
+		});
+
+		// Malformed / indeterminate records MUST return null (fail closed)
+		const badPayloads: unknown[] = [
+			null,
+			"ok",
+			[],
+			{ username: "alice", is_bot: false }, // missing id
+			{ id: "u-other", username: "alice", is_bot: false }, // mismatched id
+			{ id: "u-bad", username: "", is_bot: false }, // empty username
+			{ id: "u-bad", username: "alice", is_bot: null }, // null is_bot
+			{ id: "u-bad", username: "alice", is_bot: 0 }, // numeric zero
+			{ id: "u-bad", username: "alice", is_bot: "false" }, // string boolean
+			{ id: "u-bad", username: "alice" }, // bare stub omitting is_bot & MM user metadata
+			{
+				id: "u-bad",
+				username: "botstub",
+				bot_description: "a bot",
+				roles: "system_user",
+				create_at: 1_700_000_000_000,
+				delete_at: 0,
+			}, // bot_description without boolean is_bot
+		];
+		for (const payload of badPayloads) {
+			expect(parseMattermostUser(payload, "u-bad")).toBeNull();
+		}
+
+		// getUser returns unknown (`isBot: null`) with immutable userId on malformed 200 JSON
+		let body: unknown = { id: "u-other", username: "spoofed", is_bot: false };
+		const client = new MattermostClient({
+			url: "http://mm.example.test:8065",
+			token: "tok",
+			fetchImpl: (async () => new Response(JSON.stringify(body), { status: 200 })) as unknown as typeof fetch,
+		});
+		expect(await client.getUser("u-req")).toEqual({ id: "u-req", username: "u-req", isBot: null });
+
+		body = { id: "u-req", username: "spoofed", is_bot: 0 };
+		expect(await client.getUser("u-req")).toEqual({ id: "u-req", username: "u-req", isBot: null });
 	});
 });

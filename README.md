@@ -319,8 +319,8 @@ Only one session holds the active delivery lease for a given profile at a time. 
 
 - **Secret isolation:** Mattermost bearer tokens are loaded only inside `omp-mattermostd` from `0600` non-symlink files, scrubbed from logs and errors, and never placed in `WHOAMI.md`, IPC frames, LLM prompts, transcripts, or tool results.
 - **Same-UID trust boundary:** `0600` sidecars, the `0700` state/runtime directory, the `0600` SQLite database, and the `0600` Unix socket isolate credentials and mailboxes from other OS users. They do **not** isolate against hostile processes running under the same OS UID (including arbitrary shell commands executed by an agent): `pid` and `sessionId` are self-reported over the local socket, and any same-UID process that can open the socket can interact with the daemon.
-- **Untrusted peer framing:** Every `mattermost:incoming` batch begins with an explicit untrusted-peer banner, renders verified server metadata (`channel`, `username`, sender role `(bot)` / `(human)` / `(unknown)` when user lookup fails, `post_id`, `thread`, timestamp) outside the message body, and wraps both post bodies and model-written backlog digests inside per-delivery random boundary fences with literal-fence neutralization. Attachment filenames are sanitized before they appear in a header.
-- **Untrusted attachments:** `mattermost_attachment` labels every result as untrusted peer content, because text inside an image can carry a prompt injection just as a message can. The label is guidance to the model, not a sandbox.
+- **Untrusted peer framing & optional verified operator authority:** By default (`operatorUserIds: []`), every `mattermost:incoming` batch and `mattermost_read` response begins with an explicit untrusted-peer banner, renders verified server metadata (`channel`, `username`, sender role `(bot)` / `(human)` / `(unknown)` when user lookup fails, `post_id`, `thread`, timestamp) outside the message body, and wraps both post bodies and model-written backlog digests inside per-delivery random boundary fences with literal-fence neutralization. When an operator opts in via `defaults.operatorUserIds` (or per-sidecar `operatorUserIds`, pinning immutable Mattermost user IDs with `is_bot === false`), verbatim posts from those accounts are labeled `(operator)` in the verified outer header and switch the banner to verified-operator (or mixed-trust when peer posts or a digest are present). Bots, non-operator humans, failed `(unknown)` lookups, and model-written digests never receive `(operator)` authority. Attachment filenames are sanitized before they appear in a header.
+- **Untrusted attachments:** `mattermost_attachment` labels every result as untrusted peer content, because text inside an image can carry a prompt injection just as a message can (even if forwarded by an operator). The label is guidance to the model, not a sandbox.
 
 ## Configuration reference (`defaults`)
 
@@ -340,7 +340,7 @@ Keys accepted under `defaults` in `~/.omp/agent/omp-mattermost/config.json` (mos
 | `backlogMentionCap` | `10` | Older direct `@mentions` preserved verbatim on connect |
 | `backlogSummaryMaxPosts` / `backlogSummaryMaxBytes` | `200` / `65536` | Upper bounds for older posts fetched into the extension summarizer |
 | `maxBatchPosts` / `maxBatchBytes` | `50` / `65536` | Per-batch verbatim post count and UTF-8 byte ceilings |
-| `maxPostChars` | `4096` | Per-post character truncation limit in push deliveries (`mattermost_read` returns full text) |
+| `maxPostChars` | `4096` | Per-post character truncation limit in push deliveries (`mattermost_read` returns up to `120,000` chars per post; truncated posts never carry `(operator)` authority) |
 | `startupBacklogPolicy` | `"aside"` | Startup backlog delivery mode: `"aside"` (wakes idle / joins busy at a step boundary), `"inject"` (adds the backlog to context without starting a turn when idle; steers the running turn when busy via `triggerTurn: false`), or `"manual"` (holds automatic pushes on that lease until `/mattermost sync`) |
 | `leasePolicy` | `"standby"` | Second-session conflict behavior: `"standby"` or `"reject"` |
 | `allowSubagentPresence` | `true` | Allow writable-profile subagents (`agentKind === "sub" && !profileReadOnly`) |
@@ -352,6 +352,7 @@ Keys accepted under `defaults` in `~/.omp/agent/omp-mattermost/config.json` (mos
 | `attachmentsDir` | *(state dir)* | Attachment cache directory. Must be empty or an existing `omp-mattermost` cache (marked by `CACHEDIR.TAG`), because eviction deletes files in it |
 | `attachmentCacheMaxBytes` | `104857600` | Attachment cache size before least recently used files are evicted |
 | `transcodePngToJpeg` | `false` | Upload PNGs as JPEG for Mattermost `10.5` mobile previews. Transparent areas turn black, so dark text on a transparent background can become unreadable |
+| `operatorUserIds` | `[]` | Optional immutable Mattermost user IDs (`is_bot === false`) whose verbatim posts are labeled `(operator)` in verified outer headers (fail-closed empty by default; bots, digests, and attachments never inherit operator authority) |
 | `retentionDays` / `maxRetainedRowsPerAgent` | `14` / `5000` | SQLite retention policy for terminal (`acked`/`skipped`/`deleted`) rows |
 
 ## Development & testing

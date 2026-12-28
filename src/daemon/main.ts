@@ -296,7 +296,9 @@ async function cmdAddProfile(argv: readonly string[], env: Record<string, string
 	}
 
 	const loaded = loadDaemonConfiguration(env);
-	const resolved = resolveSidecarForProfile(canonicalProfile, loaded.defaults, env);
+	const sidecarWarnings: string[] = [];
+	const resolved = resolveSidecarForProfile(canonicalProfile, loaded.defaults, env, sidecarWarnings);
+	for (const warn of sidecarWarnings) console.error(`${DAEMON_NAME} warning: ${warn}`);
 	if (!resolved) {
 		console.error(
 			`${DAEMON_NAME} add-profile: no valid 0600 sidecar (mattermost.json or mattermost.env) beside ${canonicalProfile}. Pass --env-file <0600-env> to create one.`,
