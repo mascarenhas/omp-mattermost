@@ -38,6 +38,7 @@ export interface ConfigModuleApi {
 		profilePath: string,
 		defaults: DaemonDefaults,
 		env?: Record<string, string | undefined>,
+		warnings?: string[],
 	): ResolvedAgentConfig | null;
 	loadRegistry(registryPath: string): RegistryFile;
 	registerProfileInRegistry(registryPath: string, profilePath: string, agentId: string): RegistryFile;
@@ -239,6 +240,7 @@ export interface MailboxStoreApi {
 		cursor?: number,
 		maxPosts?: number,
 		maxBytes?: number,
+		operatorUserIds?: readonly string[],
 	): PullOverflowOkData | null;
 	/** C4: Reconcile `hello` held/persisted deliveries BEFORE pushing anything new. */
 	reconcileOnHello(
@@ -257,7 +259,15 @@ export interface MailboxStoreApi {
 	readPosts(
 		agentId: string,
 		channelId: string,
-		options?: { rootId?: string; limit?: number; before?: string; after?: string; unreadOnly?: boolean; boardRootId?: string },
+		options?: {
+			rootId?: string;
+			limit?: number;
+			before?: string;
+			after?: string;
+			unreadOnly?: boolean;
+			boardRootId?: string;
+			operatorUserIds?: readonly string[];
+		},
 	): DeliveryPost[];
 	getPostById(agentId: string, postId: string): { postId: string; channelId: string; rootId: string } | null;
 	getAttachmentMeta(agentId: string, fileId: string): StoredAttachment | null;

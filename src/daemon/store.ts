@@ -7,6 +7,7 @@ import { dirname } from "node:path";
 import {
 	computeThreadTag,
 	isRecord,
+	isVerifiedOperatorUser,
 	type AttachmentMeta,
 	type BackfillGap,
 	type DeliveryBatch,
@@ -138,13 +139,20 @@ function rowToCursor(row: CursorRow): ChannelCursorRecord {
 	};
 }
 
-function rowToDeliveryPost(row: InboxRow, maxPostChars: number, boardRootId?: string): DeliveryPost {
+function rowToDeliveryPost(
+	row: InboxRow,
+	maxPostChars: number,
+	boardRootId?: string,
+	operatorUserIds?: readonly string[],
+): DeliveryPost {
 	let message = row.message;
 	let truncated = false;
 	if (maxPostChars > 0 && message.length > maxPostChars) {
 		message = message.slice(0, maxPostChars);
 		truncated = true;
 	}
+	const isBot = decodeIsBot(row.is_bot);
+	const isOperator = !truncated && isVerifiedOperatorUser(row.user_id, isBot, operatorUserIds);
 	const attachments = JSON.parse(row.attachments_json) as AttachmentMeta[];
 	return {
 		postId: row.post_id,
@@ -154,7 +162,8 @@ function rowToDeliveryPost(row: InboxRow, maxPostChars: number, boardRootId?: st
 		threadTag: computeThreadTag(row.post_id, row.root_id, boardRootId),
 		userId: row.user_id,
 		username: row.username,
-		isBot: decodeIsBot(row.is_bot),
+		isBot,
+		...(isOperator ? { isOperator: true } : {}),
 		message,
 		truncated,
 		createAt: row.create_at,
@@ -327,6 +336,19 @@ export class MailboxStore implements MailboxStoreApi {
 		const inboxColumns = this.#db.query("PRAGMA table_info(inbox)").all() as Array<{ name: string }>;
 		if (!inboxColumns.some(col => col.name === "attachments_json")) {
 			this.#db.exec("ALTER TABLE inbox ADD COLUMN attachments_json TEXT NOT NULL DEFAULT '[]'");
+		}
+		// v0.2.1 strict user-lookup verification: atomically purge pre-v0.2.1 `users_cache` rows
+		// AND demote pre-v0.2.1 `inbox.is_bot = 0` classifications to `-1` (`isBot: null`, unknown)
+		// while preserving messages, attachments, and queue state intact, so no leniently classified
+		// pre-upgrade row can grant `(operator)` authority on push, mailbox read, or extension recheck.
+		const uv = this.#db.query("PRAGMA user_version").get() as { user_version: number } | null;
+		if ((uv?.user_version ?? 0) < 2) {
+			const migrateV2 = this.#db.transaction(() => {
+				this.#db.exec("DELETE FROM users_cache;");
+				this.#db.exec("UPDATE inbox SET is_bot = -1 WHERE is_bot = 0;");
+				this.#db.exec("PRAGMA user_version = 2;");
+			});
+			migrateV2();
 		}
 	}
 
@@ -921,7 +943,12 @@ export class MailboxStore implements MailboxStoreApi {
 			const truncatedCount = this.getOverflowTruncatedCount(agentId);
 
 			const convert = (row: InboxRow): DeliveryPost =>
-				rowToDeliveryPost(row, maxPostChars, channelMap.get(row.channel_id)?.boardRootId);
+				rowToDeliveryPost(
+					row,
+					maxPostChars,
+					channelMap.get(row.channel_id)?.boardRootId,
+					options.defaults.operatorUserIds,
+				);
 
 			const markInFlight = this.#db.query(
 				`UPDATE inbox
@@ -1084,6 +1111,7 @@ export class MailboxStore implements MailboxStoreApi {
 		cursor = 0,
 		maxPosts = 50,
 		maxBytes = 49_152,
+		operatorUserIds?: readonly string[],
 	): PullOverflowOkData | null {
 		const snap = this.#db
 			.query("SELECT overflow_post_ids_json FROM delivery_snapshots WHERE agent_id = ? AND delivery_id = ?")
@@ -1134,7 +1162,7 @@ export class MailboxStore implements MailboxStoreApi {
 				idx++;
 				continue;
 			}
-			const dp = rowToDeliveryPost(row, snapMaxPostChars, boardRootIds[row.channel_id]);
+			const dp = rowToDeliveryPost(row, snapMaxPostChars, boardRootIds[row.channel_id], operatorUserIds);
 			const sz = estimatePostJsonBytes(dp);
 			if (posts.length > 0 && usedBytes + sz > limitBytes) break;
 			posts.push(dp);
@@ -1340,6 +1368,7 @@ export class MailboxStore implements MailboxStoreApi {
 			after?: string;
 			unreadOnly?: boolean;
 			boardRootId?: string;
+			operatorUserIds?: readonly string[];
 		},
 	): DeliveryPost[] {
 		const limit = Math.max(1, Math.min(500, Math.floor(options?.limit ?? 30)));
@@ -1380,7 +1409,7 @@ export class MailboxStore implements MailboxStoreApi {
 
 		const rows = this.#db.query(sql).all(...args) as InboxRow[];
 		if (!forward) rows.reverse();
-		return rows.map(row => rowToDeliveryPost(row, 0, options?.boardRootId));
+		return rows.map(row => rowToDeliveryPost(row, 0, options?.boardRootId, options?.operatorUserIds));
 	}
 
 	getPostById(agentId: string, postId: string): { postId: string; channelId: string; rootId: string } | null {

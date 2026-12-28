@@ -786,4 +786,115 @@ describe("MailboxStore #25 backlog snapshot, preserved mentions, paged pullOverf
 			store.close();
 		}
 	});
+
+	test("v0.2.1 migration invalidates pre-upgrade users_cache and inbox human rows once while preserving queue state, and withholds isOperator on truncated push posts", () => {
+		const dbPath = join(makeTempDir(), "mailbox-v020.db");
+		const old = new Database(dbPath, { create: true });
+		old.exec(`
+			CREATE TABLE inbox (
+				agent_id TEXT NOT NULL,
+				post_id TEXT NOT NULL,
+				channel_id TEXT NOT NULL,
+				channel_name TEXT NOT NULL,
+				root_id TEXT NOT NULL DEFAULT '',
+				user_id TEXT NOT NULL,
+				username TEXT NOT NULL,
+				is_bot INTEGER NOT NULL DEFAULT 0,
+				message TEXT NOT NULL DEFAULT '',
+				create_at INTEGER NOT NULL,
+				update_at INTEGER NOT NULL,
+				delete_at INTEGER NOT NULL DEFAULT 0,
+				status TEXT NOT NULL CHECK (status IN ('pending', 'in_flight', 'acked', 'skipped', 'deleted')),
+				delivery_id TEXT,
+				delivered_at INTEGER,
+				acked_at INTEGER,
+				attachments_json TEXT NOT NULL DEFAULT '[]',
+				PRIMARY KEY (agent_id, post_id)
+			);
+			INSERT INTO inbox (agent_id, post_id, channel_id, channel_name, user_id, username, is_bot, message, create_at, update_at, status)
+			VALUES
+				('vega', 'p-legacy-op', 'ch-1', 'mural', 'u-op', 'alice', 0, 'legacy pending operator post', 1000, 1000, 'pending'),
+				('vega', 'p-legacy-bot', 'ch-1', 'mural', 'u-bot', 'helper', 1, 'legacy pending bot post', 1001, 1001, 'pending');
+			CREATE TABLE users_cache (
+				server_key TEXT NOT NULL,
+				user_id TEXT NOT NULL,
+				username TEXT NOT NULL,
+				is_bot INTEGER NOT NULL DEFAULT 0,
+				fetched_at INTEGER NOT NULL,
+				PRIMARY KEY (server_key, user_id)
+			);
+			INSERT INTO users_cache (server_key, user_id, username, is_bot, fetched_at)
+			VALUES ('http://mm:8065', 'u-stale', 'stalehuman', 0, ${Date.now()});
+		`);
+		old.close();
+
+		const upgraded = new MailboxStore(dbPath);
+		try {
+			// Pre-v0.2.1 cached user classification MUST be purged so strict lookup re-verifies it.
+			expect(upgraded.getUserCached("http://mm:8065", "u-stale", 60 * 60_000)).toBeNull();
+			// Newly cached strict verification survives reopen at user_version >= 2.
+			upgraded.upsertUserCache("http://mm:8065", { id: "u-fresh", username: "fresh", isBot: false });
+		} finally {
+			upgraded.close();
+		}
+
+		const reopened = new MailboxStore(dbPath);
+		try {
+			expect(reopened.getUserCached("http://mm:8065", "u-fresh", 60 * 60_000)?.username).toBe("fresh");
+			// Queue state and message bodies are preserved intact across migration.
+			expect(reopened.getCounts("vega")).toEqual({ pending: 2, inFlight: 0 });
+
+			// Pre-upgrade pending human row (`is_bot = 0`) was demoted to unknown (`isBot: null`) so neither
+			// mailbox read, push delivery, nor extension re-evaluation can elevate it to `(operator)`.
+			const legacyRead = reopened.readPosts("vega", "ch-1", { operatorUserIds: ["u-op"] });
+			const legacyOpRead = legacyRead.find(p => p.postId === "p-legacy-op")!;
+			const legacyBotRead = legacyRead.find(p => p.postId === "p-legacy-bot")!;
+			expect(legacyOpRead.message).toBe("legacy pending operator post");
+			expect(legacyOpRead.isBot).toBeNull();
+			expect(legacyOpRead.isOperator).toBeUndefined();
+			expect(legacyBotRead.isBot).toBe(true);
+			expect(legacyBotRead.isOperator).toBeUndefined();
+
+			const legacyPush = reopened.snapshotDeliveryBatch("vega", {
+				reason: "live",
+				defaults: { ...DEFAULT_DAEMON_DEFAULTS, operatorUserIds: ["u-op"] },
+				agentUsername: "vega",
+				channels: [CH_MURAL],
+			})!;
+			const legacyOpPush = legacyPush.posts.find(p => p.postId === "p-legacy-op")!;
+			expect(legacyOpPush.isBot).toBeNull();
+			expect(legacyOpPush.isOperator).toBeUndefined();
+			reopened.ackDelivery("vega", legacyPush.deliveryId);
+
+			// Post-upgrade strictly verified human row keeps `isBot: false` and `isOperator: true` on full read,
+			// while push truncation (`maxPostChars`) MUST withhold `isOperator`.
+			reopened.ingestLivePost(
+				"vega",
+				makeInput("p-long-op", 10_000, {
+					channel_id: "ch-1",
+					user_id: "u-op",
+					username: "alice",
+					isBot: false,
+					message: "A".repeat(120),
+				}),
+				{ selfUserId: "u-vega", wakeEligible: true, advanceCursor: true },
+			);
+			const clippedBatch = reopened.snapshotDeliveryBatch("vega", {
+				reason: "live",
+				defaults: { ...DEFAULT_DAEMON_DEFAULTS, maxPostChars: 50, operatorUserIds: ["u-op"] },
+				agentUsername: "vega",
+				channels: [CH_MURAL],
+			})!;
+			expect(clippedBatch.posts[0]!.truncated).toBe(true);
+			expect(clippedBatch.posts[0]!.isOperator).toBeUndefined();
+
+			const fullRead = reopened.readPosts("vega", "ch-1", { operatorUserIds: ["u-op"] });
+			const newOpRead = fullRead.find(p => p.postId === "p-long-op")!;
+			expect(newOpRead.truncated).toBe(false);
+			expect(newOpRead.isBot).toBe(false);
+			expect(newOpRead.isOperator).toBe(true);
+		} finally {
+			reopened.close();
+		}
+	});
 });

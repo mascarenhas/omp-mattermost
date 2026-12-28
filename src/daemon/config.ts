@@ -35,6 +35,7 @@ import {
 } from "../env.ts";
 import {
 	DEFAULT_DAEMON_DEFAULTS,
+	FILE_ID_RE,
 	isRecord,
 	type ChannelConfigInput,
 	type DaemonDefaults,
@@ -269,7 +270,7 @@ function applyDefaultsPatch(
 	label: string,
 	warnings: string[],
 ): DaemonDefaults {
-	const out: DaemonDefaults = { ...base };
+	const out: DaemonDefaults = { ...base, operatorUserIds: [...base.operatorUserIds] };
 	if (!patch) return out;
 
 	const warn = (key: string): void => {
@@ -457,6 +458,32 @@ function applyDefaultsPatch(
 		if (typeof patch.transcodePngToJpeg === "boolean") out.transcodePngToJpeg = patch.transcodePngToJpeg;
 		else warn("transcodePngToJpeg");
 	}
+	if (patch.operatorUserIds !== undefined) {
+		if (Array.isArray(patch.operatorUserIds)) {
+			const valid: string[] = [];
+			const seen = new Set<string>();
+			let hadInvalid = false;
+			for (const raw of patch.operatorUserIds) {
+				if (typeof raw === "string") {
+					const trimmed = raw.trim();
+					if (trimmed && FILE_ID_RE.test(trimmed)) {
+						if (!seen.has(trimmed)) {
+							seen.add(trimmed);
+							valid.push(trimmed);
+						}
+						continue;
+					}
+				}
+				hadInvalid = true;
+			}
+			if (hadInvalid) warn("operatorUserIds");
+			out.operatorUserIds = valid;
+		} else {
+			// Fail closed: an explicit malformed override must never silently retain an inherited allowlist.
+			out.operatorUserIds = [];
+			warn("operatorUserIds");
+		}
+	}
 
 	return out;
 }
@@ -465,7 +492,7 @@ function applyEnvDefaultOverrides(
 	defaults: DaemonDefaults,
 	env: Record<string, string | undefined>,
 ): DaemonDefaults {
-	const out: DaemonDefaults = { ...defaults };
+	const out: DaemonDefaults = { ...defaults, operatorUserIds: [...defaults.operatorUserIds] };
 	const headless = env[ALLOW_HEADLESS_ENV]?.trim().toLowerCase();
 	if (headless === "1" || headless === "true" || headless === "yes") out.allowHeadless = true;
 	else if (headless === "0" || headless === "false" || headless === "no") out.allowHeadless = false;
@@ -775,6 +802,7 @@ export function resolveSidecarForProfile(
 	profilePath: string,
 	defaults: DaemonDefaults = DEFAULT_DAEMON_DEFAULTS,
 	env: Record<string, string | undefined> = process.env,
+	warnings: string[] = [],
 ): ResolvedAgentConfig | null {
 	const canonical = canonicalizeProfilePath(profilePath, env);
 	const dir = dirname(canonical);
@@ -797,7 +825,6 @@ export function resolveSidecarForProfile(
 				: basename(canonical) === pinned;
 			if (!matches) return null;
 		}
-		const warnings: string[] = [];
 		return buildResolvedAgentFromSidecarObject(
 			canonical,
 			sidecarObj,
@@ -1032,7 +1059,7 @@ export function loadDaemonConfiguration(
 
 	for (const canonical of candidateProfiles) {
 		try {
-			const resolved = resolveSidecarForProfile(canonical, defaults, env);
+			const resolved = resolveSidecarForProfile(canonical, defaults, env, warnings);
 			if (!resolved) {
 				warnings.push(`profile ${canonical}: no matching ${SIDECAR_JSON_FILENAME} or ${SIDECAR_ENV_FILENAME} sidecar found`);
 				continue;

@@ -23,6 +23,7 @@ import {
 	type DeliveryPost,
 	type DownloadFileOkData,
 	formatByteSize,
+	isVerifiedOperatorUser,
 	type MattermostFileInfoRaw,
 	type MattermostPostRaw,
 	type PolicyOkData,
@@ -35,6 +36,7 @@ import {
 	type ResolvedAgentConfig,
 	type ResolvedChannelConfig,
 	sanitizeAttachmentName,
+	sanitizeSenderName,
 	type WakePolicy,
 	type WsConnectionState,
 } from "../protocol.ts";
@@ -92,8 +94,9 @@ function capReadPostsByBytes(
 
 	const fitOne = (post: DeliveryPost): DeliveryPost => {
 		if (post.message.length <= MAX_SINGLE_READ_POST_CHARS) return post;
+		const { isOperator: _withheld, ...rest } = post;
 		return {
-			...post,
+			...rest,
 			message: post.message.slice(0, MAX_SINGLE_READ_POST_CHARS),
 			truncated: true,
 		};
@@ -501,8 +504,8 @@ export class AgentSupervisor implements IpcAgentTarget {
 		await this.#identityPromise;
 	}
 
-	async #resolveUser(userId: string, hintUsername?: string): Promise<MattermostUserInfo> {
-		if (!userId) return { id: "", username: hintUsername || "unknown", isBot: null };
+	async #resolveUser(userId: string, _hintUsername?: string): Promise<MattermostUserInfo> {
+		if (!userId) return { id: "", username: "unknown", isBot: null };
 		if (userId === this.#userId) {
 			return { id: userId, username: this.#username, isBot: true };
 		}
@@ -516,14 +519,17 @@ export class AgentSupervisor implements IpcAgentTarget {
 		}
 		try {
 			const fetched = await this.#client.getUser(userId);
-			this.#userMemoryCache.set(userId, fetched);
-			this.#host.store.upsertUserCache(serverKey, fetched, this.#host.now());
-			return fetched;
+			if (fetched.isBot !== null && fetched.id === userId) {
+				this.#userMemoryCache.set(userId, fetched);
+				this.#host.store.upsertUserCache(serverKey, fetched, this.#host.now());
+				return fetched;
+			}
+			// Indeterminate / malformed user record: do not cache and keep immutable ID only.
+			return { id: userId, username: sanitizeSenderName(userId), isBot: null };
 		} catch {
 			// #62 #8: Lookup failure -> unknown sender type (`isBot: null`), NEVER "human",
-			// and never cached so transient failures self-heal on subsequent posts.
-			const fallbackName = hintUsername?.replace(/^@/, "") || userId;
-			return { id: userId, username: fallbackName, isBot: null };
+			// never cached, and never copies an unverified sender_name hint into the outer header.
+			return { id: userId, username: sanitizeSenderName(userId), isBot: null };
 		}
 	}
 
@@ -922,6 +928,9 @@ export class AgentSupervisor implements IpcAgentTarget {
 			loopBreakerTripped: guard.tripped,
 			...(guard.reason ? { loopBreakerReason: guard.reason } : {}),
 			outboundRemainingPerMin: guard.remainingPerMin,
+			...(this.#config.defaults.operatorUserIds.length > 0
+				? { operatorUserIds: [...this.#config.defaults.operatorUserIds] }
+				: {}),
 			channels: this.getChannelStatuses(),
 			daemonUptimeMs: this.#host.getDaemonUptimeMs(),
 		};
@@ -966,6 +975,7 @@ export class AgentSupervisor implements IpcAgentTarget {
 			cursor,
 			maxPosts,
 			maxBytes ?? this.#config.defaults.overflowPageMaxBytes,
+			this.#config.defaults.operatorUserIds,
 		);
 	}
 
@@ -1317,6 +1327,7 @@ export class AgentSupervisor implements IpcAgentTarget {
 				after: params.after,
 				unreadOnly: true,
 				boardRootId: ch.boardRootId,
+				operatorUserIds: this.#config.defaults.operatorUserIds,
 			});
 			return finalizeRead(posts, "mailbox");
 		}
@@ -1363,11 +1374,22 @@ export class AgentSupervisor implements IpcAgentTarget {
 						? filtered.slice(0, limit)
 						: filtered.slice(filtered.length - limit)
 					: filtered;
-			const posts: DeliveryPost[] = [];
+			const resolvedRows: Array<{
+				p: MattermostPostRaw;
+				user: MattermostUserInfo;
+				attachments: AttachmentMeta[];
+			}> = [];
 			for (const p of sliced) {
 				const user = await this.#resolveUser(p.user_id);
 				const attachments = attachmentsFromPost(await this.#hydrateFiles(p));
-				posts.push({
+				resolvedRows.push({ p, user, attachments });
+			}
+			// Snapshot operator policy ONCE synchronously after all awaits complete so a concurrent
+			// SIGHUP cannot produce mixed policy versions inside one response.
+			const currentOperatorIds = this.#config.defaults.operatorUserIds;
+			const posts: DeliveryPost[] = resolvedRows.map(({ p, user, attachments }) => {
+				const isOperator = isVerifiedOperatorUser(p.user_id, user.isBot, currentOperatorIds);
+				return {
 					postId: p.id,
 					channelId: p.channel_id || ch.id,
 					channelName: ch.name,
@@ -1376,13 +1398,14 @@ export class AgentSupervisor implements IpcAgentTarget {
 					userId: p.user_id,
 					username: user.username,
 					isBot: user.isBot,
+					...(isOperator ? { isOperator: true } : {}),
 					message: p.message ?? "",
 					truncated: false,
 					createAt: p.create_at,
 					updateAt: p.update_at,
 					...(attachments.length > 0 ? { attachments } : {}),
-				});
-			}
+				};
+			});
 			return finalizeRead(posts, "live");
 		} catch (err) {
 			if (err instanceof IpcError) throw err;
@@ -1393,6 +1416,7 @@ export class AgentSupervisor implements IpcAgentTarget {
 				after: params.after,
 				unreadOnly: false,
 				boardRootId: ch.boardRootId,
+				operatorUserIds: this.#config.defaults.operatorUserIds,
 			});
 			return finalizeRead(posts, "mailbox");
 		}
@@ -1655,8 +1679,9 @@ export class DaemonSupervisor implements IpcBackend {
 
 		const task = (async () => {
 			let resolved: ResolvedAgentConfig | null;
+			const sidecarWarnings: string[] = [];
 			try {
-				resolved = this.#deps.config.resolveSidecarForProfile(canonical, this.#defaults, this.#env);
+				resolved = this.#deps.config.resolveSidecarForProfile(canonical, this.#defaults, this.#env, sidecarWarnings);
 			} catch (err) {
 				const msg = err instanceof Error ? err.message : String(err);
 				throw new IpcError("invalid_sidecar", `Invalid Mattermost sidecar for ${canonical}: ${msg}`);
@@ -1677,6 +1702,7 @@ export class DaemonSupervisor implements IpcBackend {
 				);
 			}
 
+			for (const warn of sidecarWarnings) this.onLog?.("warn", warn);
 			this.#deps.config.registerProfileInRegistry(this.#registryPath, canonical, resolved.agentId);
 			return this.#startAgentSupervisor(resolved);
 		})().finally(() => {

@@ -21,6 +21,7 @@ import {
 	formatSenderRole,
 	isRecord,
 	sanitizeForBoundary,
+	sanitizeSenderName,
 } from "../protocol.ts";
 
 export type CompleteFn = (model: Model, context: Context, options?: SimpleStreamOptions) => Promise<AssistantMessage>;
@@ -257,16 +258,18 @@ export function buildOverflowSummaryPrompt(
 	];
 
 	for (const post of posts) {
-		const senderRole = formatSenderRole(post.isBot);
+		const senderRole = formatSenderRole(post.isBot, post.isOperator, post.truncated);
+		const safeSender = sanitizeSenderName(post.username, boundary);
 		const threadPart =
 			post.threadTag === "top"
 				? "top-level"
 				: post.threadTag === "shared"
 					? `shared root_id=${post.rootId || post.postId}`
 					: `thread root_id=${post.rootId}`;
+		const truncNote = post.truncated ? " [truncated; operator authority withheld]" : "";
 		lines.push("");
 		lines.push(
-			`Post #${post.channelName} | id=${post.postId} | ${threadPart} | from=${post.username} (${senderRole}) | at=${formatUtcTimestamp(post.createAt)}`,
+			`Post #${post.channelName} | id=${post.postId} | ${threadPart} | from=${safeSender} (${senderRole}) | at=${formatUtcTimestamp(post.createAt)}${truncNote}`,
 		);
 		const attachmentsLine = formatAttachmentsLine(post.attachments, boundary);
 		if (attachmentsLine) lines.push(attachmentsLine);

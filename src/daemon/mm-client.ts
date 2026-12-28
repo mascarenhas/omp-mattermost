@@ -7,6 +7,7 @@ import {
 	FILE_ID_RE,
 	isRecord,
 	redactSecrets,
+	sanitizeSenderName,
 	type BackfillGap,
 	type MattermostFileInfoRaw,
 	type MattermostPostRaw,
@@ -20,6 +21,50 @@ import type {
 	MattermostUserInfo,
 	MattermostWsHandlers,
 } from "./contracts.ts";
+
+/**
+ * Strictly validates a Mattermost `/api/v4/users/*` response before classifying `isBot`.
+ *
+ * Mattermost's Go `model.User` tags `IsBot bool` with `json:"is_bot,omitempty"`, so real
+ * human accounts omit the `is_bot` key when `false` while always carrying `roles`,
+ * `create_at > 0`, and `delete_at` (and never `bot_description`). Any explicit non-boolean
+ * `is_bot` (`null`, `0`, `"false"`, etc.), missing/mismatched `id`, missing `username`,
+ * `bot_description` without boolean `is_bot`, or bare stub omitting both `is_bot` and
+ * Mattermost user metadata fails closed (`null`).
+ */
+export function parseMattermostUser(data: unknown, expectedUserId?: string): MattermostUserInfo | null {
+	if (!isRecord(data)) return null;
+	const id = typeof data.id === "string" ? data.id.trim() : "";
+	if (!id || (expectedUserId !== undefined && id !== expectedUserId)) return null;
+	const rawUsername = typeof data.username === "string" ? data.username.trim() : "";
+	if (!rawUsername) return null;
+
+	let isBot: boolean;
+	if (Object.hasOwn(data, "is_bot")) {
+		if (typeof data.is_bot !== "boolean") return null;
+		isBot = data.is_bot;
+	} else if (Object.hasOwn(data, "bot_description")) {
+		return null;
+	} else if (
+		typeof data.roles === "string" &&
+		data.roles.trim().length > 0 &&
+		typeof data.create_at === "number" &&
+		Number.isFinite(data.create_at) &&
+		data.create_at > 0 &&
+		typeof data.delete_at === "number" &&
+		Number.isFinite(data.delete_at)
+	) {
+		isBot = false;
+	} else {
+		return null;
+	}
+
+	return {
+		id,
+		username: rawUsername,
+		isBot,
+	};
+}
 
 export class MattermostHttpError extends Error {
 	constructor(
@@ -405,20 +450,29 @@ export class MattermostClient implements MattermostClientApi {
 	}
 
 	async getMe(): Promise<MattermostUserInfo> {
-		const data = await this.#restRequest<Record<string, unknown>>("GET", "users/me");
+		const data = await this.#restRequest<unknown>("GET", "users/me");
+		const parsed = parseMattermostUser(data);
+		if (parsed) return parsed;
+		const rec = isRecord(data) ? data : {};
+		const id = typeof rec.id === "string" ? rec.id.trim() : "";
+		const username = typeof rec.username === "string" ? rec.username.trim() : "";
 		return {
-			id: typeof data.id === "string" ? data.id : "",
-			username: typeof data.username === "string" ? data.username : "",
-			isBot: Boolean(data.is_bot),
+			id,
+			username,
+			isBot: typeof rec.is_bot === "boolean" ? rec.is_bot : null,
 		};
 	}
 
 	async getUser(userId: string): Promise<MattermostUserInfo> {
-		const data = await this.#restRequest<Record<string, unknown>>("GET", `users/${encodeURIComponent(userId)}`);
+		const data = await this.#restRequest<unknown>("GET", `users/${encodeURIComponent(userId)}`);
+		const parsed = parseMattermostUser(data, userId);
+		if (parsed) return parsed;
+		// Indeterminate or mismatched user record: fail closed to unknown (`isBot: null`)
+		// using only the immutable requested userId so the caller never caches or elevates it.
 		return {
-			id: typeof data.id === "string" ? data.id : userId,
-			username: typeof data.username === "string" ? data.username : userId,
-			isBot: Boolean(data.is_bot),
+			id: userId,
+			username: sanitizeSenderName(userId),
+			isBot: null,
 		};
 	}
 
