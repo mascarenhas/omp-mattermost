@@ -204,10 +204,9 @@ export interface OutboundRateCheckResult {
 	reason?: string;
 }
 
+/** Handle for one outbound post in progress; it holds a slot until committed, consumed, or released. */
 export interface OutboundSlotReservation {
-	readonly timestamp: number;
-	committed: boolean;
-	released: boolean;
+	readonly reservedAt: number;
 }
 
 export interface OutboundPolicyState {
@@ -229,6 +228,9 @@ const MINUTE_MS = 60_000;
 export class OutboundPolicyGuard {
 	#config: OutboundPolicyConfig;
 	readonly #now: () => number;
+	/** Posts still uploading or awaiting createPost; they count against every window however long they take. */
+	readonly #inFlight = new Set<OutboundSlotReservation>();
+	/** Completion times, so limits apply to when posts were sent rather than when they were requested. */
 	readonly #outboundTimestamps: number[] = [];
 	readonly #autoOutboundTimestamps: number[] = [];
 
@@ -265,9 +267,10 @@ export class OutboundPolicyGuard {
 		}
 	}
 
+	/** Counts in-flight posts plus those completed within `windowMs`. */
 	#countRecentOutbound(now: number, windowMs: number): { count: number; oldestInWindow: number | null } {
 		const cutoff = now - windowMs;
-		let count = 0;
+		let count = this.#inFlight.size;
 		let oldestInWindow: number | null = null;
 		for (const ts of this.#outboundTimestamps) {
 			if (ts > cutoff) {
@@ -287,8 +290,8 @@ export class OutboundPolicyGuard {
 
 		if (this.#config.maxBurstPosts > 0 && this.#config.burstWindowMs > 0) {
 			const burst = this.#countRecentOutbound(now, this.#config.burstWindowMs);
-			if (burst.count >= this.#config.maxBurstPosts && burst.oldestInWindow !== null) {
-				const retryAfterMs = Math.max(1, burst.oldestInWindow + this.#config.burstWindowMs - now);
+			if (burst.count >= this.#config.maxBurstPosts) {
+				const retryAfterMs = Math.max(1, (burst.oldestInWindow ?? now) + this.#config.burstWindowMs - now);
 				return {
 					allowed: false,
 					retryAfterMs,
@@ -298,8 +301,8 @@ export class OutboundPolicyGuard {
 			}
 		}
 
-		if (this.#config.maxPostsPerMinute > 0 && minute.count >= this.#config.maxPostsPerMinute && minute.oldestInWindow !== null) {
-			const retryAfterMs = Math.max(1, minute.oldestInWindow + MINUTE_MS - now);
+		if (this.#config.maxPostsPerMinute > 0 && minute.count >= this.#config.maxPostsPerMinute) {
+			const retryAfterMs = Math.max(1, (minute.oldestInWindow ?? now) + MINUTE_MS - now);
 			return {
 				allowed: false,
 				retryAfterMs,
@@ -327,7 +330,8 @@ export class OutboundPolicyGuard {
 				reason: check.reason ?? "Outbound rate limit reached",
 			};
 		}
-		this.#outboundTimestamps.push(now);
+		const reservation: OutboundSlotReservation = { reservedAt: now };
+		this.#inFlight.add(reservation);
 		const minute = this.#countRecentOutbound(now, MINUTE_MS);
 		const remainingPerMin =
 			this.#config.maxPostsPerMinute > 0
@@ -335,7 +339,7 @@ export class OutboundPolicyGuard {
 				: Number.MAX_SAFE_INTEGER;
 		return {
 			allowed: true,
-			reservation: { timestamp: now, committed: false, released: false },
+			reservation,
 			remainingPerMin,
 		};
 	}
@@ -346,22 +350,25 @@ export class OutboundPolicyGuard {
 		options?: { autonomous?: boolean; now?: number },
 	): OutboundPolicyState {
 		const now = options?.now ?? this.#now();
-		this.#prune(now);
-		if (!reservation.committed && !reservation.released) {
-			reservation.committed = true;
-			if (options?.autonomous !== false) {
-				this.#autoOutboundTimestamps.push(now);
-			}
+		if (this.consumeOutboundSlot(reservation, now) && options?.autonomous !== false) {
+			this.#autoOutboundTimestamps.push(now);
 		}
 		return this.getState(now);
 	}
 
+	/**
+	 * Settles a slot whose post may or may not exist (e.g. createPost timed out or returned 5xx): it counts
+	 * against the hard limits from `now` but not toward the loop breaker. Returns false if already settled.
+	 */
+	consumeOutboundSlot(reservation: OutboundSlotReservation, now: number = this.#now()): boolean {
+		if (!this.#inFlight.delete(reservation)) return false;
+		this.#outboundTimestamps.push(now);
+		return true;
+	}
+
 	/** Releases a reserved slot when a post definitely did not reach the server (e.g. local/4xx error before creation). */
 	releaseOutboundSlot(reservation: OutboundSlotReservation): void {
-		if (reservation.committed || reservation.released) return;
-		reservation.released = true;
-		const idx = this.#outboundTimestamps.lastIndexOf(reservation.timestamp);
-		if (idx >= 0) this.#outboundTimestamps.splice(idx, 1);
+		this.#inFlight.delete(reservation);
 	}
 
 	/** Records an outbound post by this agent and returns updated breaker + rate-limit state. */

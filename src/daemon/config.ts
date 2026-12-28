@@ -20,6 +20,7 @@ import {
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import {
 	ALLOW_HEADLESS_ENV,
+	ATTACHMENTS_DIR_ENV,
 	DB_PATH_ENV,
 	MAX_IPC_LINE_BYTES,
 	PID_PATH_ENV,
@@ -66,6 +67,8 @@ const VALID_WAKE: Readonly<Record<WakePolicy, true>> = { all: true, mentions: tr
 const VALID_STARTUP_POLICY: Readonly<Record<StartupBacklogPolicy, true>> = { aside: true, inject: true, manual: true };
 const VALID_LEASE_POLICY: Readonly<Record<LeasePolicy, true>> = { standby: true, reject: true };
 const MAX_SAFE_BATCH_BYTES = MAX_IPC_LINE_BYTES - 16_384;
+/** Upper bound for `maxUploadBytes` / `maxDownloadBytes`; transfers are buffered in memory. */
+const MAX_TRANSFER_BYTES = 50 * 1024 * 1024;
 
 export function expandHome(inputPath: string, env: Record<string, string | undefined> = process.env): string {
 	const trimmed = inputPath.trim();
@@ -252,6 +255,10 @@ function isPositiveFinite(v: unknown, min = 1): v is number {
 	return typeof v === "number" && Number.isFinite(v) && v >= min;
 }
 
+function isFiniteInRange(v: unknown, min: number, max: number): v is number {
+	return isPositiveFinite(v, min) && v <= max;
+}
+
 function isNonNegativeFinite(v: unknown): v is number {
 	return typeof v === "number" && Number.isFinite(v) && v >= 0;
 }
@@ -276,6 +283,11 @@ function applyDefaultsPatch(
 	if (patch.dbPath !== undefined) {
 		if (typeof patch.dbPath === "string" && patch.dbPath.trim()) out.dbPath = patch.dbPath.trim();
 		else warn("dbPath");
+	}
+	if (patch.attachmentsDir !== undefined) {
+		if (typeof patch.attachmentsDir === "string" && patch.attachmentsDir.trim()) {
+			out.attachmentsDir = patch.attachmentsDir.trim();
+		} else warn("attachmentsDir");
 	}
 	if (patch.registryPath !== undefined) {
 		if (typeof patch.registryPath === "string" && patch.registryPath.trim()) out.registryPath = patch.registryPath.trim();
@@ -421,6 +433,30 @@ function applyDefaultsPatch(
 			out.maxBackfillBackwardPages = Math.floor(patch.maxBackfillBackwardPages);
 		} else warn("maxBackfillBackwardPages");
 	}
+	if (patch.maxAttachmentsPerPost !== undefined) {
+		if (isFiniteInRange(patch.maxAttachmentsPerPost, 1, 10)) {
+			out.maxAttachmentsPerPost = Math.floor(patch.maxAttachmentsPerPost);
+		} else warn("maxAttachmentsPerPost");
+	}
+	if (patch.maxUploadBytes !== undefined) {
+		if (isFiniteInRange(patch.maxUploadBytes, 1024, MAX_TRANSFER_BYTES)) {
+			out.maxUploadBytes = Math.floor(patch.maxUploadBytes);
+		} else warn("maxUploadBytes");
+	}
+	if (patch.maxDownloadBytes !== undefined) {
+		if (isFiniteInRange(patch.maxDownloadBytes, 1024, MAX_TRANSFER_BYTES)) {
+			out.maxDownloadBytes = Math.floor(patch.maxDownloadBytes);
+		} else warn("maxDownloadBytes");
+	}
+	if (patch.attachmentCacheMaxBytes !== undefined) {
+		if (isFiniteInRange(patch.attachmentCacheMaxBytes, 1024 * 1024, 1024 * 1024 * 1024)) {
+			out.attachmentCacheMaxBytes = Math.floor(patch.attachmentCacheMaxBytes);
+		} else warn("attachmentCacheMaxBytes");
+	}
+	if (patch.transcodePngToJpeg !== undefined) {
+		if (typeof patch.transcodePngToJpeg === "boolean") out.transcodePngToJpeg = patch.transcodePngToJpeg;
+		else warn("transcodePngToJpeg");
+	}
 
 	return out;
 }
@@ -439,6 +475,7 @@ function applyEnvDefaultOverrides(
 
 	if (env[SOCKET_PATH_ENV]?.trim()) out.socketPath = env[SOCKET_PATH_ENV]!.trim();
 	if (env[DB_PATH_ENV]?.trim()) out.dbPath = env[DB_PATH_ENV]!.trim();
+	if (env[ATTACHMENTS_DIR_ENV]?.trim()) out.attachmentsDir = env[ATTACHMENTS_DIR_ENV]!.trim();
 	if (env[REGISTRY_PATH_ENV]?.trim()) out.registryPath = env[REGISTRY_PATH_ENV]!.trim();
 	if (env[PID_PATH_ENV]?.trim()) out.pidPath = env[PID_PATH_ENV]!.trim();
 	return out;
@@ -544,6 +581,22 @@ function resolveChannelEntries(
 	return resolved;
 }
 
+/** Files that identify or authenticate an agent and must never be uploaded as attachments. */
+function agentSensitivePaths(
+	canonicalProfile: string,
+	extraFiles: readonly string[],
+	env: Record<string, string | undefined>,
+): string[] {
+	const dir = dirname(canonicalProfile);
+	const files = [
+		canonicalProfile,
+		join(dir, SIDECAR_JSON_FILENAME),
+		join(dir, SIDECAR_ENV_FILENAME),
+		...extraFiles.map(file => canonicalizeProfilePath(file, env)),
+	];
+	return [...new Set(files)];
+}
+
 function buildResolvedAgentFromSidecarObject(
 	canonicalProfile: string,
 	rawObj: SidecarJsonConfig,
@@ -555,15 +608,18 @@ function buildResolvedAgentFromSidecarObject(
 	warnings: string[],
 	explicitAgentId?: string,
 ): ResolvedAgentConfig {
+	const credentialFiles: string[] = [];
 	let envVars: Record<string, string> = {};
 	if (typeof rawObj.envFile === "string" && rawObj.envFile.trim()) {
 		const resolvedEnvPath = resolveRelativeTo(rawObj.envFile, baseDir, env);
+		credentialFiles.push(resolvedEnvPath);
 		envVars = parseEnvFileStrict(resolvedEnvPath, `${label}.envFile`);
 	}
 
 	let tokenFromFile = "";
 	if (typeof rawObj.tokenFile === "string" && rawObj.tokenFile.trim()) {
 		const resolvedTokenPath = resolveRelativeTo(rawObj.tokenFile, baseDir, env);
+		credentialFiles.push(resolvedTokenPath);
 		assertPrivateRegularFile(resolvedTokenPath, `${label}.tokenFile`);
 		tokenFromFile = readFileSync(resolvedTokenPath, "utf8").trim();
 	}
@@ -641,6 +697,7 @@ function buildResolvedAgentFromSidecarObject(
 		...(teamId ? { teamId } : {}),
 		channels,
 		defaults: effectiveDefaults,
+		sensitivePaths: agentSensitivePaths(canonicalProfile, credentialFiles, env),
 	};
 }
 
@@ -695,6 +752,7 @@ function buildResolvedAgentFromEnvFile(
 			},
 		],
 		defaults: effectiveDefaults,
+		sensitivePaths: agentSensitivePaths(canonicalProfile, [], env),
 	};
 }
 

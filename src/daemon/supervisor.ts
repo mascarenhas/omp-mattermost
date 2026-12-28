@@ -2,13 +2,18 @@
 // M2 catching_up -> caught_up backfill state machine, M8 outbound policy guard,
 // dynamic 0600 sidecar auto-registration, SIGHUP hot-reload, and IPC lease delivery.
 
+import { createHash } from "node:crypto";
+import { resolve } from "node:path";
 import {
 	MAX_IPC_LINE_BYTES,
+	resolveDefaultAttachmentsDir,
 	resolveDefaultDbPath,
+	resolveDefaultPidPath,
 	resolveDefaultSocketPath,
 } from "../env.ts";
 import {
 	type AgentStatusSnapshot,
+	type AttachmentMeta,
 	type ChannelCatchupState,
 	type ChannelStatusSnapshot,
 	computeThreadTag,
@@ -16,8 +21,12 @@ import {
 	DEFAULT_DAEMON_DEFAULTS,
 	type DeliveryBatch,
 	type DeliveryPost,
+	type DownloadFileOkData,
+	formatByteSize,
+	type MattermostFileInfoRaw,
 	type MattermostPostRaw,
 	type PolicyOkData,
+	type PostAttachmentInput,
 	type PostOkData,
 	type PullOverflowOkData,
 	type ReadOkData,
@@ -25,10 +34,19 @@ import {
 	redactSecrets,
 	type ResolvedAgentConfig,
 	type ResolvedChannelConfig,
+	sanitizeAttachmentName,
 	type WakePolicy,
 	type WsConnectionState,
 } from "../protocol.ts";
-import { configModule } from "./config.ts";
+import {
+	AttachmentCache,
+	attachmentsFromPost,
+	fileInfoToMeta,
+	type PreparedAttachment,
+	prepareUploadAttachments,
+	sniffMagicMime,
+} from "./attachments.ts";
+import { configModule, expandHome } from "./config.ts";
 import type {
 	ConfigModuleApi,
 	EnrichedInboxInput,
@@ -44,7 +62,7 @@ import {
 	IpcServer,
 	type LeaseSnapshot,
 } from "./ipc.ts";
-import { MattermostClient, MattermostHttpError } from "./mm-client.ts";
+import { MattermostClient, MattermostFileTooLargeError, MattermostHttpError } from "./mm-client.ts";
 import { CoalesceScheduler, matchesWakePolicy, OutboundPolicyGuard } from "./policy.ts";
 import { MailboxStore } from "./store.ts";
 
@@ -160,6 +178,7 @@ export interface DaemonSupervisorOptions {
 	deps?: SupervisorDeps;
 	socketPath?: string;
 	dbPath?: string;
+	attachmentsDir?: string;
 	ipcHeartbeatMs?: number;
 	ipcPongTimeoutMs?: number;
 	backfillRetryBaseMs?: number;
@@ -169,6 +188,10 @@ export interface DaemonSupervisorOptions {
 interface AgentSupervisorHost {
 	readonly store: MailboxStoreApi;
 	readonly ipc: IpcServer;
+	readonly attachments: AttachmentCache;
+	readonly env: Record<string, string | undefined>;
+	/** Files and bearer tokens of the daemon and of every supervised agent. */
+	readonly getUploadSecrets: () => { sensitivePaths: string[]; secrets: string[] };
 	readonly now: () => number;
 	readonly backfillRetryBaseMs?: number;
 	readonly backfillRetryMaxMs?: number;
@@ -214,6 +237,8 @@ export class AgentSupervisor implements IpcAgentTarget {
 	readonly #channelByName = new Map<string, ResolvedChannelConfig>();
 	readonly #catchupState = new Map<string, ChannelCatchupState>();
 	readonly #userMemoryCache = new Map<string, MattermostUserInfo>();
+	/** Inserts in progress (live posts by post ID, seeds/backfills by channel ID) that a racing edit must outlast. */
+	readonly #pendingInserts = new Map<string, Promise<unknown>>();
 
 	#username: string;
 	#userId: string;
@@ -363,7 +388,7 @@ export class AgentSupervisor implements IpcAgentTarget {
 			},
 			onPosted: (post, channelId, senderName) => {
 				if (!this.#running) return;
-				void this.#handleWsPosted(post, channelId, senderName).catch(err =>
+				void this.#trackInsert(post.id, this.#handleWsPosted(post, channelId, senderName)).catch(err =>
 					this.#logError("WS posted handler failed", err),
 				);
 			},
@@ -502,8 +527,51 @@ export class AgentSupervisor implements IpcAgentTarget {
 		}
 	}
 
-	async #enrichPost(ch: ResolvedChannelConfig, post: MattermostPostRaw, hintUsername?: string): Promise<EnrichedInboxInput> {
-		const user = await this.#resolveUser(post.user_id, hintUsername);
+	#trackInsert<T>(key: string, work: Promise<T>): Promise<T> {
+		const settled = work
+			.catch(() => {})
+			.finally(() => {
+				if (this.#pendingInserts.get(key) === settled) this.#pendingInserts.delete(key);
+			});
+		this.#pendingInserts.set(key, settled);
+		return work;
+	}
+
+	/** Fetches details for `file_ids` missing from `metadata.files`; failures leave them to placeholder metadata. */
+	async #hydrateFiles(post: MattermostPostRaw): Promise<MattermostPostRaw> {
+		const files = new Map((post.metadata?.files ?? []).map(info => [info.id, info]));
+		const missing = (post.file_ids ?? []).filter(id => !files.has(id));
+		if (missing.length === 0) return post;
+		const logFailure = (err: unknown): void => {
+			const msg = this.#scrub(err instanceof Error ? err.message : String(err));
+			this.#host.log("warn", `[${this.agentId}] Attachment metadata lookup failed for post ${post.id}: ${msg}`);
+		};
+		try {
+			for (const info of await this.#client.getPostFilesInfo(post.id)) files.set(info.id, info);
+		} catch (err) {
+			logFailure(err);
+		}
+		// In parallel, so an unresponsive server costs one more timeout rather than one per file.
+		await Promise.all(
+			missing
+				.filter(id => !files.has(id))
+				.map(async id => {
+					try {
+						const info = await this.#client.getFileInfo(id);
+						if (info) files.set(id, info);
+					} catch (err) {
+						logFailure(err);
+					}
+				}),
+		);
+		return { ...post, metadata: { files: [...files.values()] } };
+	}
+
+	async #enrichPost(ch: ResolvedChannelConfig, rawPost: MattermostPostRaw, hintUsername?: string): Promise<EnrichedInboxInput> {
+		const [user, post] = await Promise.all([
+			this.#resolveUser(rawPost.user_id, hintUsername),
+			this.#hydrateFiles(rawPost),
+		]);
 		return {
 			post,
 			channelName: ch.name,
@@ -561,7 +629,7 @@ export class AgentSupervisor implements IpcAgentTarget {
 		for (const ch of channels) {
 			if (!this.#running) return;
 			try {
-				const outcome = await this.#backfillChannel(ch);
+				const outcome = await this.#trackInsert(ch.id, this.#backfillChannel(ch));
 				if (outcome.insertedPending > 0) insertedAnyPending = true;
 				if (outcome.hasUnclosedGap) needsRetry = true;
 			} catch (err) {
@@ -587,6 +655,11 @@ export class AgentSupervisor implements IpcAgentTarget {
 				this.#config.defaults.maxRetainedRowsPerAgent,
 				this.#host.now(),
 			);
+			try {
+				this.#host.attachments.prune();
+			} catch (err) {
+				this.#logError("Attachment cache pruning failed", err);
+			}
 			this.#host.ipc.notifyStatusUpdate(this.agentId);
 			const deliverable = this.#host.store.getDeliverablePendingCount(this.agentId, this.#effectiveChannels());
 			if (this.#manualBacklogHold && !this.#leaseHasSynced && deliverable === 0 && !anyUncaught) {
@@ -663,6 +736,7 @@ export class AgentSupervisor implements IpcAgentTarget {
 			nextLastUpdateAt: result.nextLastUpdateAt,
 			gap: result.gap,
 		});
+		for (const post of result.deletedPosts) this.#dropCachedFiles(post);
 
 		// #62 #6 / #66: Keep channel in `catching_up` while an unclosed gap exists so live WS posts
 		// cannot advance `channel_cursors` past the gap; backoff retry resumes from `gap.resumeBeforePostId`.
@@ -688,6 +762,7 @@ export class AgentSupervisor implements IpcAgentTarget {
 		}
 
 		const enriched = await this.#enrichPost(ch, post, senderName);
+		if (!this.#running) return;
 		const isSelf = Boolean(this.#userId && post.user_id === this.#userId);
 
 		// Human inbound post immediately resets the M8 autonomous outbound loop breaker.
@@ -721,14 +796,29 @@ export class AgentSupervisor implements IpcAgentTarget {
 		const ch = this.#channelById.get(channelId || post.channel_id);
 		if (!ch) return;
 		const enriched = await this.#enrichPost(ch, post);
+		if (!this.#running) return;
 		this.#host.store.applyPostEdit(this.agentId, enriched);
+		// An insert in progress may carry the pre-edit version, so apply the edit again once it lands.
+		const inserts = [this.#pendingInserts.get(post.id), this.#pendingInserts.get(ch.id)].filter(p => p !== undefined);
+		if (inserts.length === 0) return;
+		await Promise.all(inserts);
+		if (this.#running) this.#host.store.applyPostEdit(this.agentId, enriched);
 	}
 
 	#handleWsPostDeleted(post: MattermostPostRaw, channelId: string): void {
 		const ch = this.#channelById.get(channelId || post.channel_id);
 		if (!ch) return;
-		this.#host.store.applyPostDelete(this.agentId, post.id, post.delete_at || this.#host.now());
+		this.#host.store.applyPostDelete(this.agentId, post.id, post.delete_at || this.#host.now(), post);
+		this.#dropCachedFiles(post);
 		this.#host.ipc.notifyStatusUpdate(this.agentId);
+	}
+
+	#dropCachedFiles(deletedPost: MattermostPostRaw): void {
+		try {
+			for (const fileId of deletedPost.file_ids ?? []) this.#host.attachments.remove(this.agentId, fileId);
+		} catch (err) {
+			this.#logError("Removing cached files of a deleted post failed", err);
+		}
 	}
 
 	// ========================================================================
@@ -951,11 +1041,28 @@ export class AgentSupervisor implements IpcAgentTarget {
 		throw new IpcError("channel_not_found", `Unknown channel "${channelRef}" for agent ${this.agentId}`);
 	}
 
+	async #uploadAttachments(channelId: string, prepared: readonly PreparedAttachment[]): Promise<MattermostFileInfoRaw[]> {
+		const uploaded: MattermostFileInfoRaw[] = [];
+		for (const file of prepared) {
+			try {
+				uploaded.push(await this.#client.uploadFile(channelId, file.filename, file.bytes, file.mimeType));
+			} catch (err) {
+				const msg = this.#scrub(err instanceof Error ? err.message : String(err));
+				throw new IpcError(
+					err instanceof MattermostHttpError && err.status === 413 ? "file_too_large" : "upstream_error",
+					`Mattermost upload of "${file.filename}" failed (nothing was posted): ${msg}`,
+				);
+			}
+		}
+		return uploaded;
+	}
+
 	async post(params: {
 		channel?: string;
 		message: string;
 		rootId?: string;
 		replyToPostId?: string;
+		attachments?: readonly PostAttachmentInput[];
 	}): Promise<PostOkData> {
 		// #62 #7: Synchronously reserve an outbound rate-limit slot BEFORE any await so concurrent
 		// calls cannot bypass `maxPostsPerMinute` or `maxBurstPosts`.
@@ -967,6 +1074,7 @@ export class AgentSupervisor implements IpcAgentTarget {
 		}
 
 		let ch: ResolvedChannelConfig;
+		let files: MattermostFileInfoRaw[] = [];
 		let effectiveRootId = params.rootId?.trim() || "";
 		let resolvedChannelRef = params.channel;
 
@@ -992,20 +1100,38 @@ export class AgentSupervisor implements IpcAgentTarget {
 			}
 
 			ch = this.#resolveChannel(resolvedChannelRef);
+
+			if (params.attachments && params.attachments.length > 0) {
+				// Every file is validated before the first upload, so one bad path never leaks the others.
+				const prepared = await prepareUploadAttachments(params.attachments, {
+					limits: this.#config.defaults,
+					...this.#host.getUploadSecrets(),
+					env: this.#host.env,
+				});
+				files = await this.#uploadAttachments(ch.id, prepared);
+			}
 		} catch (err) {
-			// Local channel-resolution error before HTTP send -> safely release reserved slot.
+			// Failed before createPost (channel, attachment, or upload) -> safely release reserved slot.
 			this.#outboundGuard.releaseOutboundSlot(reserved.reservation);
 			throw err;
 		}
 
 		let created: MattermostPostRaw;
 		try {
-			created = await this.#client.createPost(ch.id, params.message, effectiveRootId || undefined);
+			created = await this.#client.createPost(
+				ch.id,
+				params.message,
+				effectiveRootId || undefined,
+				undefined,
+				files.map(f => f.id),
+			);
 		} catch (err) {
 			const definitelyNotCreated = err instanceof MattermostHttpError && err.status >= 400 && err.status < 500;
 			if (definitelyNotCreated) {
 				// Server rejected with 4xx without creating post -> safe to release slot.
 				this.#outboundGuard.releaseOutboundSlot(reserved.reservation);
+			} else {
+				this.#outboundGuard.consumeOutboundSlot(reserved.reservation);
 			}
 			const msg = this.#scrub(err instanceof Error ? err.message : String(err));
 			const hint = definitelyNotCreated
@@ -1027,7 +1153,7 @@ export class AgentSupervisor implements IpcAgentTarget {
 		this.#host.store.ingestLivePost(
 			this.agentId,
 			{
-				post: created,
+				post: files.length > 0 ? { ...created, file_ids: files.map(f => f.id), metadata: { files } } : created,
 				channelName: ch.name,
 				username: this.#username,
 				isBot: true,
@@ -1047,6 +1173,96 @@ export class AgentSupervisor implements IpcAgentTarget {
 			rootId: finalRootId,
 			createAt: created.create_at,
 			loopBreakerTripped: guardState.tripped,
+			...(files.length > 0 ? { attachments: files.map(fileInfoToMeta) } : {}),
+		};
+	}
+
+	#fileError(fileId: string, err: unknown): IpcError {
+		if (err instanceof MattermostFileTooLargeError) {
+			const limit = formatByteSize(err.maxBytes);
+			return new IpcError("file_too_large", `File ${fileId} exceeds the ${limit} download limit`);
+		}
+		if (err instanceof MattermostHttpError) {
+			if (err.status === 404) return new IpcError("file_not_found", `File ${fileId} not found`);
+			if (err.status === 403) {
+				return new IpcError("channel_not_found", `File ${fileId} is not in a channel this agent can access`);
+			}
+		}
+		const msg = this.#scrub(err instanceof Error ? err.message : String(err));
+		return new IpcError("upstream_error", `Mattermost download of file ${fileId} failed: ${msg}`);
+	}
+
+	/**
+	 * Resolves a file's metadata and owning channel from the mailbox, else from the server. Servers can keep
+	 * reporting a file as live after its post is deleted, so the post itself must still exist and carry it.
+	 */
+	async #locateFile(fileId: string): Promise<{ meta: AttachmentMeta; channelId: string; postId?: string }> {
+		const notFound = new IpcError("file_not_found", `File ${fileId} not found`);
+		const stored = this.#host.store.getAttachmentMeta(this.agentId, fileId);
+		if (stored?.deleted) throw notFound;
+		// `size: 0` marks placeholder metadata recorded when the server lookup failed.
+		if (stored && stored.size > 0) return { meta: stored, channelId: stored.channelId, postId: stored.postId };
+		try {
+			const info = await this.#client.getFileInfo(fileId);
+			if (!info || info.delete_at) throw notFound;
+			if (!info.post_id) return { meta: fileInfoToMeta(info), channelId: info.channel_id ?? "" };
+			const post = await this.#client.getPost(info.post_id);
+			if (!post || post.delete_at || (post.file_ids && !post.file_ids.includes(fileId))) throw notFound;
+			return { meta: fileInfoToMeta(info), channelId: post.channel_id, postId: post.id };
+		} catch (err) {
+			throw err instanceof IpcError ? err : this.#fileError(fileId, err);
+		}
+	}
+
+	async downloadFile(fileId: string): Promise<DownloadFileOkData> {
+		try {
+			return await this.#downloadLiveFile(fileId);
+		} catch (err) {
+			if (err instanceof IpcError && err.code === "file_not_found") this.#host.attachments.remove(this.agentId, fileId);
+			throw err;
+		}
+	}
+
+	async #downloadLiveFile(fileId: string): Promise<DownloadFileOkData> {
+		const { meta, channelId, postId } = await this.#locateFile(fileId);
+		const ch = this.#channelById.get(channelId);
+		if (!ch) {
+			throw new IpcError(
+				"channel_not_found",
+				`File ${fileId} does not belong to a configured channel for agent ${this.agentId}`,
+			);
+		}
+		const maxBytes = this.#config.defaults.maxDownloadBytes;
+		if (meta.size > maxBytes) throw this.#fileError(fileId, new MattermostFileTooLargeError(maxBytes));
+
+		const cached = this.#host.attachments.get(this.agentId, fileId, meta.size);
+		let bytes = cached?.bytes;
+		if (!bytes) {
+			try {
+				bytes = await this.#client.downloadFile(fileId, maxBytes);
+			} catch (err) {
+				throw this.#fileError(fileId, err);
+			}
+		}
+		// The post may have been deleted while the server was being queried.
+		if (postId && this.#host.store.isPostDeleted(this.agentId, postId)) {
+			throw new IpcError("file_not_found", `File ${fileId} not found`);
+		}
+		const localPath = cached?.path ?? this.#host.attachments.put(this.agentId, fileId, bytes);
+		return {
+			fileId,
+			...(postId ? { postId } : {}),
+			channelId: ch.id,
+			channelName: ch.name,
+			name: sanitizeAttachmentName(meta.name),
+			mimeType: meta.mimeType,
+			detectedMimeType: sniffMagicMime(bytes, meta.mimeType),
+			size: bytes.length,
+			...(meta.width ? { width: meta.width } : {}),
+			...(meta.height ? { height: meta.height } : {}),
+			localPath,
+			sha256: createHash("sha256").update(bytes).digest("hex"),
+			cached: cached !== null,
 		};
 	}
 
@@ -1150,6 +1366,7 @@ export class AgentSupervisor implements IpcAgentTarget {
 			const posts: DeliveryPost[] = [];
 			for (const p of sliced) {
 				const user = await this.#resolveUser(p.user_id);
+				const attachments = attachmentsFromPost(await this.#hydrateFiles(p));
 				posts.push({
 					postId: p.id,
 					channelId: p.channel_id || ch.id,
@@ -1163,6 +1380,7 @@ export class AgentSupervisor implements IpcAgentTarget {
 					truncated: false,
 					createAt: p.create_at,
 					updateAt: p.update_at,
+					...(attachments.length > 0 ? { attachments } : {}),
 				});
 			}
 			return finalizeRead(posts, "live");
@@ -1224,6 +1442,7 @@ export class DaemonSupervisor implements IpcBackend {
 	readonly #now: () => number;
 	readonly #socketPathOverride?: string;
 	readonly #dbPathOverride?: string;
+	readonly #attachmentsDirOverride?: string;
 	readonly #ipcHeartbeatMsOverride?: number;
 	readonly #ipcPongTimeoutMsOverride?: number;
 	readonly #backfillRetryBaseMsOverride?: number;
@@ -1233,6 +1452,8 @@ export class DaemonSupervisor implements IpcBackend {
 	#started = false;
 	#store: MailboxStoreApi | null = null;
 	#ipc: IpcServer | null = null;
+	#attachments: AttachmentCache | null = null;
+	#configPath = "";
 	#defaults: DaemonDefaults = { ...DEFAULT_DAEMON_DEFAULTS };
 	#registryPath = "";
 	#socketPath = "";
@@ -1248,6 +1469,7 @@ export class DaemonSupervisor implements IpcBackend {
 		this.#now = deps.now ?? Date.now;
 		this.#socketPathOverride = options.socketPath;
 		this.#dbPathOverride = options.dbPath;
+		this.#attachmentsDirOverride = options.attachmentsDir;
 		this.#ipcHeartbeatMsOverride = options.ipcHeartbeatMs;
 		this.#ipcPongTimeoutMsOverride = options.ipcPongTimeoutMs;
 		this.#backfillRetryBaseMsOverride = options.backfillRetryBaseMs;
@@ -1289,7 +1511,15 @@ export class DaemonSupervisor implements IpcBackend {
 		for (const warn of loaded.warnings) this.onLog?.("warn", warn);
 
 		this.#defaults = loaded.defaults;
+		this.#configPath = loaded.configPath;
 		this.#registryPath = loaded.registryPath;
+		const attachmentsDir =
+			this.#attachmentsDirOverride ?? loaded.defaults.attachmentsDir ?? resolveDefaultAttachmentsDir(this.#env);
+		this.#attachments = new AttachmentCache(
+			resolve(expandHome(attachmentsDir, this.#env)),
+			{ maxBytes: loaded.defaults.attachmentCacheMaxBytes, retentionDays: loaded.defaults.retentionDays },
+			this.#now,
+		);
 		this.#socketPath = this.#socketPathOverride ?? loaded.defaults.socketPath ?? resolveDefaultSocketPath(this.#env);
 		this.#dbPath = this.#dbPathOverride ?? loaded.defaults.dbPath ?? resolveDefaultDbPath(this.#env);
 
@@ -1363,6 +1593,10 @@ export class DaemonSupervisor implements IpcBackend {
 
 		this.#defaults = loaded.defaults;
 		this.#registryPath = loaded.registryPath;
+		this.#attachments?.updateLimits({
+			maxBytes: loaded.defaults.attachmentCacheMaxBytes,
+			retentionDays: loaded.defaults.retentionDays,
+		});
 
 		const added: string[] = [];
 		const updated: string[] = [];
@@ -1453,11 +1687,32 @@ export class DaemonSupervisor implements IpcBackend {
 		return task;
 	}
 
+	#uploadSecrets(): { sensitivePaths: string[]; secrets: string[] } {
+		const agents = [...this.#agentsByProfile.values()].map(agent => agent.config);
+		return {
+			sensitivePaths: [
+				this.#configPath,
+				this.#registryPath,
+				this.#dbPath,
+				`${this.#dbPath}-wal`,
+				`${this.#dbPath}-shm`,
+				this.#socketPath,
+				this.#defaults.pidPath ?? resolveDefaultPidPath(this.#env),
+				...agents.flatMap(agent => agent.sensitivePaths ?? []),
+			],
+			secrets: agents.map(agent => agent.token),
+		};
+	}
+
 	#startAgentSupervisor(cfg: ResolvedAgentConfig): AgentSupervisor {
+		if (!this.#attachments) throw new Error("DaemonSupervisor is not started");
 		const client = this.#deps.createClient(cfg);
 		const supervisor = new AgentSupervisor(cfg, client, {
 			store: this.store,
 			ipc: this.ipc,
+			attachments: this.#attachments,
+			env: this.#env,
+			getUploadSecrets: () => this.#uploadSecrets(),
 			now: this.#now,
 			backfillRetryBaseMs: this.#backfillRetryBaseMsOverride,
 			backfillRetryMaxMs: this.#backfillRetryMaxMsOverride,

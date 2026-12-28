@@ -1,6 +1,16 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { randomUUID } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import {
+	chmodSync,
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	rmSync,
+	statSync,
+	symlinkSync,
+	writeFileSync,
+} from "node:fs";
 import { createConnection, type Socket as NetSocket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -10,6 +20,7 @@ import {
 	type AckOkData,
 	type ByeOkData,
 	type DeliveryBatch,
+	type DownloadFileOkData,
 	type HelloOkData,
 	type HeldOkData,
 	type IpcClientMessage,
@@ -18,6 +29,7 @@ import {
 	type IpcServerMessage,
 	type IpcServerPush,
 	type LeaseRevokedEvent,
+	type MattermostFileInfoRaw,
 	type MattermostPostRaw,
 	type PolicyOkData,
 	type PostOkData,
@@ -63,7 +75,20 @@ class MockMattermostServer {
 		rootId: string;
 		id: string;
 		pendingPostId?: string;
+		fileIds?: string[];
 	}> = [];
+	readonly files = new Map<string, { info: MattermostFileInfoRaw; bytes: Uint8Array<ArrayBuffer> }>();
+	/** Raw `GET /files/{id}` requests, excluding `/info`. */
+	fileDownloads = 0;
+	failUploadStatus = 0;
+	/** Uploads that still succeed before `failUploadStatus` applies. */
+	uploadsBeforeFailure = 0;
+	onUpload: (() => void) | null = null;
+	/** `GET /posts/{id}/files/info` requests received. */
+	postFilesRequests = 0;
+	failPostFilesInfo = false;
+	readonly failFileInfoIds = new Set<string>();
+	#fileInfoGate: Promise<void> | null = null;
 	failUsersLookup = false;
 	failChannelPostsCount = 0;
 	createPostDelayMs = 0;
@@ -93,9 +118,32 @@ class MockMattermostServer {
 			delete_at: post.delete_at ?? 0,
 			root_id: post.root_id ?? "",
 			type: post.type ?? "",
+			...(post.file_ids ? { file_ids: post.file_ids } : {}),
 		};
 		this.#posts.set(full.id, full);
 		return full;
+	}
+
+	addFile(info: MattermostFileInfoRaw, bytes: Uint8Array<ArrayBuffer>): void {
+		this.files.set(info.id, { info, bytes });
+	}
+
+	/** Holds `GET /posts/{id}/files/info` replies until the returned function is called. */
+	holdFileInfo(): () => void {
+		const gate = Promise.withResolvers<void>();
+		this.#fileInfoGate = gate.promise;
+		return gate.resolve;
+	}
+
+	broadcastPostChange(event: "post_edited" | "post_deleted", post: MattermostPostRaw): void {
+		const frame = JSON.stringify({
+			event,
+			broadcast: { channel_id: post.channel_id },
+			data: { post: JSON.stringify(post) },
+		});
+		for (const ws of this.#wsClients) {
+			if (ws.data.authenticated) ws.send(frame);
+		}
 	}
 
 	/** Pauses the next `GET /channels/.../posts?after=...` request so tests can inject live WS posts mid-backfill (M2). */
@@ -177,6 +225,45 @@ class MockMattermostServer {
 					return Response.json(p);
 				}
 
+				const postFilesMatch = /^\/api\/v4\/posts\/([^/]+)\/files\/info$/.exec(url.pathname);
+				if (req.method === "GET" && postFilesMatch) {
+					self.postFilesRequests++;
+					await self.#fileInfoGate;
+					if (self.failPostFilesInfo) return Response.json({ message: "simulated" }, { status: 500 });
+					const infos = [...self.files.values()].map(f => f.info).filter(info => info.post_id === postFilesMatch[1]);
+					return Response.json(infos);
+				}
+
+				const fileMatch = /^\/api\/v4\/files\/([^/]+)(\/info)?$/.exec(url.pathname);
+				if (req.method === "GET" && fileMatch) {
+					if (fileMatch[2] && self.failFileInfoIds.has(fileMatch[1]!)) {
+						return Response.json({ message: "simulated" }, { status: 500 });
+					}
+					const file = self.files.get(fileMatch[1]!);
+					if (!file) return Response.json({ message: "Not found" }, { status: 404 });
+					if (fileMatch[2]) return Response.json({ ...file.info, mini_preview: "AAAA" });
+					self.fileDownloads++;
+					return new Response(file.bytes);
+				}
+
+				if (req.method === "POST" && url.pathname === "/api/v4/files") {
+					self.onUpload?.();
+					if (self.failUploadStatus > 0 && self.uploadsBeforeFailure-- <= 0) {
+						return Response.json({ message: "simulated upload failure" }, { status: self.failUploadStatus });
+					}
+					const form = await req.formData();
+					const file = form.get("files") as File;
+					const info: MattermostFileInfoRaw = {
+						id: `up-${self.files.size + 1}`,
+						channel_id: String(form.get("channel_id")),
+						name: file.name,
+						size: file.size,
+						mime_type: file.type,
+					};
+					self.addFile(info, new Uint8Array(await file.arrayBuffer()));
+					return Response.json({ file_infos: [info], client_ids: [] }, { status: 201 });
+				}
+
 				const threadMatch = /^\/api\/v4\/posts\/([^/]+)\/thread$/.exec(url.pathname);
 				if (req.method === "GET" && threadMatch) {
 					const rootId = decodeURIComponent(threadMatch[1]!);
@@ -197,6 +284,7 @@ class MockMattermostServer {
 						message?: string;
 						root_id?: string;
 						pending_post_id?: string;
+						file_ids?: string[];
 					};
 					if (self.createPostDelayMs > 0) await Bun.sleep(self.createPostDelayMs);
 					const id = `srv-post-${++self.#postSeq}`;
@@ -211,7 +299,9 @@ class MockMattermostServer {
 						update_at: now,
 						delete_at: 0,
 						type: "",
+						...(body.file_ids ? { file_ids: body.file_ids } : {}),
 					};
+					for (const fid of body.file_ids ?? []) self.files.get(fid)!.info.post_id = id;
 					self.#posts.set(id, post);
 					self.createdPosts.push({
 						userId: caller.id,
@@ -220,6 +310,7 @@ class MockMattermostServer {
 						rootId: post.root_id ?? "",
 						id,
 						pendingPostId: body.pending_post_id,
+						...(body.file_ids ? { fileIds: body.file_ids } : {}),
 					});
 					self.broadcastPosted(post, false);
 					return Response.json(post, { status: 201 });
@@ -2015,6 +2106,354 @@ describe("DaemonSupervisor + IpcServer integration", () => {
 		});
 		expect(reHello.role).toBe("active");
 		expect(reHello.leaseId).toBeTruthy();
+	});
+
+	const PNG = new Uint8Array(
+		Buffer.from(
+			"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
+			"base64",
+		),
+	);
+
+	function setupAttachmentFixture(extraSidecar: Record<string, unknown> = {}, now: () => number = Date.now) {
+		const fx = newFixture();
+		const profilePath = createAgentProfile(fx, "vega", {
+			token: "tok-vega-attachments",
+			userId: "u-vega",
+			channelId: "ch-files",
+			channelName: "files",
+			wake: "all",
+			extraSidecar: { coalesceQuietMs: 10, coalesceMaxMs: 50, ...extraSidecar },
+		});
+		fx.mm.addUser({ id: "u-peer", username: "peer", is_bot: false, token: "tok-peer" });
+		fx.mm.seedPost({ id: "p-seed", channel_id: "ch-files", user_id: "u-peer", message: "seed", create_at: Date.now() - 60_000 });
+		writePrivateFile(fx.configPath, JSON.stringify({ version: 1, profiles: [profilePath] }));
+		const start = async (): Promise<DaemonSupervisor> => {
+			const daemon = new DaemonSupervisor({ deps: createDefaultSupervisorDeps({ env: fx.env, now }) });
+			fx.supervisors.push(daemon);
+			await daemon.start();
+			return daemon;
+		};
+		const waitCaughtUp = (daemon: DaemonSupervisor): Promise<void> =>
+			waitUntil(
+				() => daemon.getAgentSupervisor(profilePath)?.getChannelStatuses()[0]?.catchupState === "caught_up",
+				4_000,
+				"channel caught up",
+			);
+		return { fx, profilePath, start, waitCaughtUp };
+	}
+
+	async function startAttachmentDaemon(extraSidecar: Record<string, unknown> = {}, now?: () => number) {
+		const { fx, profilePath, start, waitCaughtUp } = setupAttachmentFixture(extraSidecar, now);
+		const daemon = await start();
+		await waitCaughtUp(daemon);
+		const hello = async (pid: number) => {
+			const client = await TestIpcClient.connect(fx.socketPath);
+			fx.clients.push(client);
+			const data = await client.requestOk<HelloOkData>({
+				type: "hello",
+				version: IPC_PROTOCOL_VERSION,
+				profilePath,
+				sessionId: `sess-${pid}`,
+				pid,
+				mode: "tui",
+				agentKind: "main",
+				profileReadOnly: false,
+			});
+			return { client, hello: data };
+		};
+		// `isProcessAlive` probes real PIDs, so both sessions borrow live ones.
+		const active = await hello(process.pid);
+		const post = (payload: { message: string; attachments?: Array<{ path: string; filename?: string }> }) =>
+			active.client.request<PostOkData>({ type: "post", leaseId: active.hello.leaseId!, ...payload });
+		return { fx, daemon, profilePath, active, hello, post };
+	}
+
+	function peerFilePost(id: string, fileIds: string[], extra: Partial<MattermostPostRaw> = {}): MattermostPostRaw {
+		const now = Date.now();
+		return {
+			id,
+			channel_id: "ch-files",
+			user_id: "u-peer",
+			message: `files on ${id}`,
+			create_at: now,
+			update_at: now,
+			delete_at: 0,
+			root_id: "",
+			type: "",
+			file_ids: fileIds,
+			...extra,
+		};
+	}
+
+	const isPush = (p: IpcServerPush): p is PushEvent => p.type === "push";
+
+	test("attachments: live WS file_ids are hydrated, then downloaded and cached by active and standby sessions", async () => {
+		const { fx, active, hello } = await startAttachmentDaemon();
+		fx.mm.addFile(
+			{ id: "file1", post_id: "p-img", channel_id: "ch-files", name: "chart.png", size: PNG.length, mime_type: "image/png", width: 1, height: 1 },
+			PNG,
+		);
+		fx.mm.broadcastPosted(peerFilePost("p-img", ["file1", "ghost"]));
+
+		const push = await active.client.waitForPush(isPush);
+		expect(push.batch.posts[0]!.attachments).toEqual([
+			{ fileId: "file1", name: "chart.png", mimeType: "image/png", size: PNG.length, width: 1, height: 1 },
+			{ fileId: "ghost", name: "attachment", mimeType: "application/octet-stream", size: 0 },
+		]);
+
+		const first = await active.client.requestOk<DownloadFileOkData>({
+			type: "download_file",
+			leaseId: active.hello.leaseId!,
+			fileId: "file1",
+		});
+		expect(first).toMatchObject({
+			fileId: "file1",
+			postId: "p-img",
+			channelId: "ch-files",
+			channelName: "files",
+			name: "chart.png",
+			detectedMimeType: "image/png",
+			size: PNG.length,
+			sha256: createHash("sha256").update(PNG).digest("hex"),
+			cached: false,
+		});
+		expect(first.localPath.startsWith(join(fx.root, "state", "omp-mattermost", "attachments"))).toBe(true);
+		expect(statSync(first.localPath).mode & 0o777).toBe(0o600);
+		expect(statSync(join(first.localPath, "..")).mode & 0o777).toBe(0o700);
+		expect(new Uint8Array(readFileSync(first.localPath))).toEqual(PNG);
+
+		const standby = await hello(process.ppid);
+		expect(standby.hello.role).toBe("standby");
+		const second = await standby.client.requestOk<DownloadFileOkData>({ type: "download_file", fileId: "file1" });
+		expect(second).toEqual({ ...first, cached: true });
+		expect(fx.mm.fileDownloads).toBe(1);
+
+		const live = await active.client.requestOk<ReadOkData>({ type: "read", limit: 1 });
+		expect(live.posts[0]!.attachments?.map(a => a.name)).toEqual(["chart.png", "attachment"]);
+	});
+
+	test("attachments: download_file refuses foreign channels, malformed ids, missing files, and oversize bodies", async () => {
+		const { fx, active } = await startAttachmentDaemon({ maxDownloadBytes: 1_024 });
+		const big = new Uint8Array(5_000);
+		const file = (id: string, extra: Partial<MattermostFileInfoRaw>): MattermostFileInfoRaw => ({
+			id,
+			name: `${id}.bin`,
+			size: 4,
+			mime_type: "application/octet-stream",
+			...extra,
+		});
+		fx.mm.seedPost({ id: "p-other", channel_id: "ch-other", user_id: "u-peer", message: "x", create_at: Date.now() - 50_000 });
+		fx.mm.addFile(file("foreign", { channel_id: "ch-other" }), PNG);
+		fx.mm.addFile(file("viapost", { post_id: "p-other" }), PNG);
+		fx.mm.addFile(file("orphan", {}), PNG);
+		fx.mm.addFile(file("deleted", { channel_id: "ch-files", delete_at: 5 }), PNG);
+		fx.mm.addFile(file("declared", { channel_id: "ch-files", size: big.length }), big);
+		fx.mm.addFile(file("lying", { channel_id: "ch-files", size: 10 }), big);
+
+		const codeFor = async (fileId: string) => {
+			const res = await active.client.request<DownloadFileOkData>({ type: "download_file", fileId });
+			return res.ok ? "ok" : res.error.code;
+		};
+		expect(await codeFor("foreign")).toBe("channel_not_found");
+		expect(await codeFor("viapost")).toBe("channel_not_found");
+		expect(await codeFor("orphan")).toBe("channel_not_found");
+		expect(await codeFor("deleted")).toBe("file_not_found");
+		expect(await codeFor("nope")).toBe("file_not_found");
+		expect(await codeFor("../../users/me")).toBe("invalid_request");
+		expect(await codeFor("declared")).toBe("file_too_large");
+		expect(fx.mm.fileDownloads).toBe(0);
+		expect(await codeFor("lying")).toBe("file_too_large");
+		expect(existsSync(join(fx.root, "state", "omp-mattermost", "attachments"))).toBe(false);
+	});
+
+	test("attachments: post uploads files, allows an empty message, and records the self-post", async () => {
+		const { fx, daemon, profilePath, active, post } = await startAttachmentDaemon({ transcodePngToJpeg: true });
+		const chart = join(fx.root, "chart.png");
+		const notes = join(fx.root, "notes.md");
+		writeFileSync(chart, PNG);
+		writeFileSync(notes, "# results\n");
+
+		const res = await post({ message: "", attachments: [{ path: chart }, { path: notes, filename: "summary" }] });
+		if (!res.ok) throw new Error(res.error.message);
+		expect(res.data.attachments!.map(a => [a.name, a.mimeType])).toEqual([
+			["chart.jpg", "image/jpeg"],
+			["summary.md", expect.stringContaining("text/markdown")],
+		]);
+		expect(fx.mm.createdPosts[0]!.fileIds).toEqual(res.data.attachments!.map(a => a.fileId));
+		const uploaded = fx.mm.files.get(res.data.attachments![0]!.fileId)!;
+		expect(uploaded.info.channel_id).toBe("ch-files");
+		expect([...uploaded.bytes.subarray(0, 3)]).toEqual([0xff, 0xd8, 0xff]);
+
+		const agent = daemon.getAgentSupervisor(profilePath)!;
+		const stored = daemon.store.readPosts(agent.agentId, "ch-files").find(p => p.postId === res.data.postId);
+		expect(stored!.attachments!.map(a => a.name)).toEqual(["chart.jpg", "summary.md"]);
+
+		const empty = await active.client.request({ type: "post", leaseId: active.hello.leaseId!, message: " ", attachments: [] });
+		expect(empty.ok ? "ok" : empty.error.code).toBe("invalid_request");
+	});
+
+	test("attachments: a refused or failed file posts nothing, uploads nothing after it, and frees the rate-limit slot", async () => {
+		const { fx, profilePath, post } = await startAttachmentDaemon({ maxPostsPerMinute: 1 });
+		const good = join(fx.root, "good.txt");
+		const link = join(fx.root, "link.txt");
+		const leaky = join(fx.root, "leaky.txt");
+		writeFileSync(good, "fine\n");
+		symlinkSync(good, link);
+		writeFileSync(leaky, "token is tok-vega-attachments\n");
+		const codeFor = async (path: string) => {
+			const res = await post({ message: "m", attachments: [{ path: good }, { path }] });
+			return res.ok ? "ok" : res.error.code;
+		};
+
+		expect(await codeFor(link)).toBe("file_rejected");
+		expect(await codeFor(leaky)).toBe("file_rejected");
+		expect(await codeFor(fx.configPath)).toBe("file_rejected");
+		expect(await codeFor(join(profilePath, "..", "mattermost.json"))).toBe("file_rejected");
+		expect(await codeFor(join(fx.root, "absent.txt"))).toBe("file_not_found");
+		expect(fx.mm.files.size).toBe(0);
+
+		fx.mm.failUploadStatus = 413;
+		expect(await codeFor(good)).toBe("file_too_large");
+		fx.mm.failUploadStatus = 500;
+		expect(await codeFor(good)).toBe("upstream_error");
+		// The first file uploads and the second fails.
+		fx.mm.uploadsBeforeFailure = 1;
+		expect(await codeFor(good)).toBe("upstream_error");
+		expect(fx.mm.files.size).toBe(1);
+		fx.mm.failUploadStatus = 0;
+		expect(fx.mm.createdPosts).toEqual([]);
+
+		// The single per-minute slot is still available after eight failures.
+		expect(await codeFor(good)).toBe("ok");
+		expect(await codeFor(good)).toBe("rate_limited");
+	});
+
+	test("attachments: uploads slower than the rate-limit window still hold their slot, as does an ambiguous 5xx", async () => {
+		let offset = 0;
+		const { fx, post } = await startAttachmentDaemon({ maxPostsPerMinute: 1 }, () => Date.now() + offset);
+		const good = join(fx.root, "good.txt");
+		writeFileSync(good, "fine\n");
+		fx.mm.onUpload = () => {
+			offset += 31_000;
+		};
+		const codeFor = async (attachments: Array<{ path: string }>) => {
+			const res = await post({ message: "m", attachments });
+			return res.ok ? "ok" : res.error.code;
+		};
+		expect(await codeFor([{ path: good }, { path: good }])).toBe("ok");
+		expect(await codeFor([])).toBe("rate_limited");
+
+		offset += 60_000;
+		fx.mm.failCreatePostStatus = 502;
+		expect(await codeFor([{ path: good }])).toBe("upstream_error");
+		expect(await codeFor([])).toBe("rate_limited");
+		offset += 60_000;
+		expect(await codeFor([])).toBe("ok");
+	});
+
+	test("attachments: files of a deleted post are refused even while the server still reports them live", async () => {
+		const { fx, daemon, profilePath, active } = await startAttachmentDaemon();
+		const { agentId } = daemon.getAgentSupervisor(profilePath)!;
+		const addFile = (id: string, postId: string) =>
+			fx.mm.addFile(
+				{ id, post_id: postId, channel_id: "ch-files", name: "a.png", size: PNG.length, mime_type: "image/png", delete_at: 0 },
+				PNG,
+			);
+		const download = async (fileId: string) => {
+			const res = await active.client.request<DownloadFileOkData>({ type: "download_file", fileId });
+			return res.ok ? res.data : res.error.code;
+		};
+
+		// Known to the mailbox and already cached.
+		addFile("warm", "p-warm");
+		const warm = peerFilePost("p-warm", ["warm"]);
+		fx.mm.broadcastPosted(warm);
+		await waitUntil(() => daemon.store.getPostById(agentId, "p-warm") !== null, 4_000, "post stored");
+		const first = await download("warm");
+		if (typeof first === "string") throw new Error(first);
+		expect(existsSync(first.localPath)).toBe(true);
+		fx.mm.broadcastPostChange("post_deleted", { ...warm, delete_at: Date.now() });
+		await waitUntil(() => daemon.store.isPostDeleted(agentId, "p-warm"), 4_000, "delete applied");
+		expect(existsSync(first.localPath)).toBe(false);
+		expect(await download("warm")).toBe("file_not_found");
+
+		// Never seen by the mailbox: the server's post decides.
+		const old = Date.now() - 90_000;
+		const seed = (id: string, extra: Partial<MattermostPostRaw>) =>
+			fx.mm.seedPost({ id, channel_id: "ch-files", user_id: "u-peer", message: "", create_at: old, ...extra });
+		seed("p-cold", { file_ids: ["cold"], delete_at: old + 1 });
+		seed("p-detached", { file_ids: [] });
+		seed("p-alive", { file_ids: ["alive"] });
+		addFile("cold", "p-cold");
+		addFile("gone", "p-hard-deleted");
+		addFile("detached", "p-detached");
+		addFile("alive", "p-alive");
+		expect(await download("cold")).toBe("file_not_found");
+		expect(await download("gone")).toBe("file_not_found");
+		expect(await download("detached")).toBe("file_not_found");
+		expect(await download("alive")).toMatchObject({ postId: "p-alive", cached: false });
+		expect(fx.mm.fileDownloads).toBe(2);
+	});
+
+	test("attachments: one failing metadata lookup does not hide the post's other files", async () => {
+		const { fx, active } = await startAttachmentDaemon();
+		for (const id of ["bad", "good"]) {
+			fx.mm.addFile({ id, post_id: "p1", channel_id: "ch-files", name: `${id}.png`, size: PNG.length, mime_type: "image/png" }, PNG);
+		}
+		fx.mm.failPostFilesInfo = true;
+		fx.mm.failFileInfoIds.add("bad");
+		fx.mm.broadcastPosted(peerFilePost("p1", ["bad", "good"]));
+		const push = await active.client.waitForPush(isPush);
+		expect(push.batch.posts[0]!.attachments!.map(a => a.name)).toEqual(["attachment", "good.png"]);
+	});
+
+	test.each(["seed", "backfill"])("attachments: edits and deletes arriving during a channel %s survive it", async phase => {
+		const { fx, profilePath, start, waitCaughtUp } = setupAttachmentFixture();
+		if (phase === "backfill") {
+			const earlier = await start();
+			await waitCaughtUp(earlier);
+			await earlier.stop();
+		}
+		const edited = fx.mm.seedPost(peerFilePost("p-edit", ["fa"]) as MattermostPostRaw & { message: string });
+		const deleted = fx.mm.seedPost(peerFilePost("p-del", ["fb"]) as MattermostPostRaw & { message: string });
+		const release = fx.mm.holdFileInfo();
+		const daemon = await start();
+		await waitUntil(() => fx.mm.postFilesRequests > 0, 4_000, "file lookup started");
+
+		fx.mm.broadcastPostChange("post_edited", { ...edited, message: "edited text", update_at: edited.update_at + 1, file_ids: [] });
+		fx.mm.broadcastPostChange("post_deleted", { ...deleted, delete_at: Date.now() });
+		const { agentId } = daemon.getAgentSupervisor(profilePath)!;
+		await waitUntil(() => daemon.store.isPostDeleted(agentId, "p-del"), 4_000, "delete received");
+		expect(daemon.store.getPostById(agentId, "p-edit")).toBeNull();
+		release();
+
+		await waitCaughtUp(daemon);
+		const messages = () => daemon.store.readPosts(agentId, "ch-files").map(p => p.message);
+		await waitUntil(() => messages().includes("edited text"), 4_000, "edit applied");
+		expect(messages()).not.toContain("files on p-del");
+		expect(daemon.store.getAttachmentMeta(agentId, "fb")).toBeNull();
+	});
+
+	test("attachments: an edit or delete racing a post's file lookup is not lost", async () => {
+		const { fx, daemon, profilePath } = await startAttachmentDaemon();
+		const release = fx.mm.holdFileInfo();
+		const edited = peerFilePost("p-edit", ["fa"]);
+		const deleted = peerFilePost("p-del", ["fb"]);
+		fx.mm.broadcastPosted(edited);
+		fx.mm.broadcastPosted(deleted);
+		fx.mm.broadcastPostChange("post_edited", { ...edited, message: "edited text", update_at: edited.update_at + 1, file_ids: [] });
+		fx.mm.broadcastPostChange("post_deleted", { ...deleted, delete_at: Date.now() });
+		// Frames arrive in order, so once this file-less post is stored the edit and delete have been received too.
+		fx.mm.broadcastPosted(peerFilePost("p-marker", []));
+		const { agentId } = daemon.getAgentSupervisor(profilePath)!;
+		const messages = () => daemon.store.readPosts(agentId, "ch-files").map(p => p.message);
+		await waitUntil(() => messages().includes("files on p-marker"), 4_000, "marker stored");
+		expect(messages()).not.toContain("files on p-edit");
+		release();
+		await waitUntil(() => messages().includes("edited text"), 4_000, "edit applied");
+		expect(messages()).not.toContain("files on p-del");
+		expect(daemon.store.isPostDeleted(agentId, "p-del")).toBe(true);
 	});
 
 	test("#71: SIGHUP token reload preserves active lease over standby even when active answers last, and ambiguous 5xx createPost warns before retry", async () => {

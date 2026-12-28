@@ -3,6 +3,7 @@ import type { MattermostPostRaw, WsConnectionState } from "../../src/protocol.ts
 import type { ChannelCursorRecord } from "../../src/daemon/contracts.ts";
 import {
 	MattermostClient,
+	MattermostFileTooLargeError,
 	MattermostHttpError,
 	type TimerAdapter,
 	type TimerHandle,
@@ -188,6 +189,127 @@ describe("MattermostClient REST failover & token redaction", () => {
 		expect(bodies[1]).toMatchObject({ channel_id: "ch-1", message: "threaded hello", root_id: "root-42" });
 		expect(typeof bodies[1]?.pending_post_id).toBe("string");
 		expect(bodies[0]?.pending_post_id).not.toBe(bodies[1]?.pending_post_id);
+	});
+});
+
+describe("MattermostClient files", () => {
+	const TOKEN = "mm-synthetic-file-token";
+
+	/** Client with a primary and a fallback URL whose responses come from `respond`. */
+	function fileClient(respond: (url: URL, init: RequestInit | undefined) => Response | Promise<Response>) {
+		const urls: string[] = [];
+		const client = new MattermostClient({
+			url: "http://primary:8065",
+			fallbackUrl: "http://fallback:8065",
+			token: TOKEN,
+			fetchImpl: (async (input: RequestInfo | URL, init?: RequestInit) => {
+				urls.push(String(input));
+				return respond(new URL(String(input)), init);
+			}) as unknown as typeof fetch,
+		});
+		return { client, urls };
+	}
+
+	const bytes = new Uint8Array([1, 2, 3, 4]);
+
+	test("uploadFile sends channel_id then the named file as multipart, and fails over on 5xx", async () => {
+		let form: FormData | undefined;
+		const { client, urls } = fileClient((url, init) => {
+			if (url.hostname === "primary") return new Response("bad gateway", { status: 502 });
+			form = init?.body as FormData;
+			expect(new Headers(init?.headers).has("content-type")).toBe(false); // fetch must set the boundary itself
+			return Response.json(
+				{ file_infos: [{ id: "f1", name: "a.png", size: 4, mime_type: "image/png", mini_preview: "AAAA" }] },
+				{ status: 201 },
+			);
+		});
+		const info = await client.uploadFile("ch-1", "a.png", bytes, "image/png");
+		expect(info).toMatchObject({ id: "f1", name: "a.png", size: 4, mime_type: "image/png" });
+		expect(info).not.toHaveProperty("mini_preview");
+		expect([...form!.keys()]).toEqual(["channel_id", "files"]);
+		expect(form!.get("channel_id")).toBe("ch-1");
+		const file = form!.get("files") as File;
+		expect(file.name).toBe("a.png");
+		expect(file.type).toBe("image/png");
+		expect(new Uint8Array(await file.arrayBuffer())).toEqual(bytes);
+		expect(urls).toEqual(["http://primary:8065/api/v4/files", "http://fallback:8065/api/v4/files"]);
+	});
+
+	test("uploadFile and downloadFile never fail over on 4xx and redact the token", async () => {
+		const { client, urls } = fileClient(() => new Response(`denied ${TOKEN}`, { status: 403 }));
+		const errors = [
+			await client.uploadFile("ch-1", "a.png", bytes, "image/png").catch((err: unknown) => err),
+			await client.downloadFile("f1", 100).catch((err: unknown) => err),
+		];
+		for (const err of errors) {
+			expect(err).toBeInstanceOf(MattermostHttpError);
+			expect((err as Error).message).toContain("[REDACTED]");
+			expect((err as Error).message).not.toContain(TOKEN);
+		}
+		expect(urls).toEqual(["http://primary:8065/api/v4/files", "http://primary:8065/api/v4/files/f1"]);
+	});
+
+	test("downloadFile returns the original bytes up to exactly the cap, failing over on 5xx", async () => {
+		const { client, urls } = fileClient(url =>
+			url.hostname === "primary" ? new Response("", { status: 503 }) : new Response(bytes),
+		);
+		expect([...(await client.downloadFile("f1", 4))]).toEqual([1, 2, 3, 4]);
+		expect(urls.at(-1)).toBe("http://fallback:8065/api/v4/files/f1");
+	});
+
+	test("downloadFile cancels an undeclared oversized stream mid-flight without trying the fallback", async () => {
+		let pulled = 0;
+		let cancelled = false;
+		const { client, urls } = fileClient(
+			() =>
+				new Response(
+					new ReadableStream<Uint8Array>({
+						pull(controller) {
+							pulled++;
+							controller.enqueue(new Uint8Array(1_000));
+						},
+						cancel() {
+							cancelled = true;
+						},
+					}),
+				),
+		);
+		const err = await client.downloadFile("f1", 2_500).catch((e: unknown) => e);
+		expect(err).toBeInstanceOf(MattermostFileTooLargeError);
+		expect(cancelled).toBe(true);
+		expect(pulled).toBeLessThan(10);
+		expect(urls).toHaveLength(1);
+	});
+
+	test("downloadFile refuses a declared oversize before reading the body", async () => {
+		const { client } = fileClient(() => new Response("tiny", { headers: { "content-length": "999999" } }));
+		expect(await client.downloadFile("f1", 100).catch((e: unknown) => e)).toBeInstanceOf(MattermostFileTooLargeError);
+	});
+
+	test("file info lookups map a missing file or post to null and []", async () => {
+		const { client, urls } = fileClient(() => new Response("{}", { status: 404 }));
+		expect(await client.getFileInfo("f1")).toBeNull();
+		expect(await client.getPostFilesInfo("p1")).toEqual([]);
+		expect(urls.map(u => new URL(u).pathname)).toEqual(["/api/v4/files/f1/info", "/api/v4/posts/p1/files/info"]);
+	});
+
+	test("posts keep file_ids and compact metadata, and createPost sends file_ids only when given", async () => {
+		const bodies: Array<Record<string, unknown>> = [];
+		const { client } = fileClient((_url, init) => {
+			bodies.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+			return Response.json({
+				...makePost("p1", 1_000),
+				file_ids: ["f1", "../escape"],
+				metadata: { files: [{ id: "f1", name: "a.png", size: 4, mime_type: "image/png", mini_preview: "AAAA" }] },
+			});
+		});
+		const post = await client.createPost("ch-1", "", undefined, undefined, ["f1"]);
+		expect(post.file_ids).toEqual(["f1"]);
+		expect(post.metadata?.files?.[0]).toMatchObject({ id: "f1", name: "a.png" });
+		expect(JSON.stringify(post)).not.toContain("mini_preview");
+		await client.createPost("ch-1", "no files", undefined, undefined, []);
+		expect(bodies[0]!.file_ids).toEqual(["f1"]);
+		expect(bodies[1]).not.toHaveProperty("file_ids");
 	});
 });
 

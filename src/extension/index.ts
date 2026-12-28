@@ -42,6 +42,7 @@ import {
 	type DeliveryBatch,
 	type DeliveryPost,
 	DEFAULT_DAEMON_DEFAULTS,
+	type DownloadFileOkData,
 	evaluateEligibility,
 	formatDeliveryBatch,
 	type GetIdentityEventPayload,
@@ -51,6 +52,7 @@ import {
 	type LeaseRevokedEvent,
 	normalizeAgentKind,
 	type PolicyOkData,
+	type PostAttachmentInput,
 	type PostOkData,
 	type PullOkData,
 	type PullOverflowOkData,
@@ -80,6 +82,12 @@ import {
 } from "./tools.ts";
 
 export { EXTENSION_NAME, SUPPORTED_HOST };
+
+/** A download runs through the daemon's upstream HTTP request, which outlasts the default IPC timeout. */
+const DOWNLOAD_TIMEOUT_MS = 45_000;
+/** The daemon uploads attachments one after another, allowing each up to 60 s, before it creates the post. */
+const UPLOAD_TIMEOUT_PER_FILE_MS = 65_000;
+const UPLOAD_TIMEOUT_BASE_MS = 30_000;
 
 export interface MattermostExtensionDeps {
 	env?: Record<string, string | undefined>;
@@ -495,19 +503,57 @@ export class MattermostRuntime {
 		});
 	}
 
-	async createPost(_ctx: ExtensionContext, params: PostToolParams): Promise<PostOkData> {
+	/** Expands `~` and resolves relative paths against the session cwd; the daemon validates the file itself. */
+	resolveAttachmentPath(ctx: ExtensionContext, rawPath: string): string {
+		const trimmed = rawPath.trim();
+		if (!trimmed) throw new Error("Attachment path cannot be empty.");
+		return resolve(ctx.cwd, expandTilde(trimmed, this.#env()));
+	}
+
+	async downloadFile(_ctx: ExtensionContext, fileId: string): Promise<DownloadFileOkData> {
+		const client = this.#requireConnectedClient();
+		return client.request<DownloadFileOkData>(
+			{
+				type: "download_file",
+				...(this.#leaseId ? { leaseId: this.#leaseId } : {}),
+				...(this.#boundProfilePath ? { profilePath: this.#boundProfilePath } : {}),
+				fileId,
+			},
+			DOWNLOAD_TIMEOUT_MS,
+		);
+	}
+
+	async createPost(
+		_ctx: ExtensionContext,
+		params: Omit<PostToolParams, "message" | "attachments"> & { message: string; attachments?: PostAttachmentInput[] },
+	): Promise<PostOkData> {
 		const client = this.#requireConnectedClient();
 		if (this.#role !== "active" || !this.#leaseId) {
 			throw new Error("Active Mattermost lease is required to post (run /mattermost claim if in standby).");
 		}
 		// Top-level default: omit rootId & replyToPostId unless explicitly specified.
-		const res = await client.request<PostOkData>({
-			type: "post",
-			leaseId: this.#leaseId,
-			...(params.channel ? { channel: params.channel } : {}),
-			message: params.message,
-			...(params.root_id ? { rootId: params.root_id } : {}),
-			...(!params.root_id && params.reply_to_post_id ? { replyToPostId: params.reply_to_post_id } : {}),
+		const attachments = params.attachments?.length ? params.attachments : undefined;
+		const request = client.request<PostOkData>(
+			{
+				type: "post",
+				leaseId: this.#leaseId,
+				...(params.channel ? { channel: params.channel } : {}),
+				message: params.message,
+				...(params.root_id ? { rootId: params.root_id } : {}),
+				...(!params.root_id && params.reply_to_post_id ? { replyToPostId: params.reply_to_post_id } : {}),
+				...(attachments ? { attachments } : {}),
+			},
+			attachments ? UPLOAD_TIMEOUT_BASE_MS + attachments.length * UPLOAD_TIMEOUT_PER_FILE_MS : undefined,
+		);
+		const res = await request.catch((err: unknown) => {
+			// The daemon keeps working after the client gives up, so a blind retry could post twice.
+			if (err instanceof IpcClientError && err.code === "timeout") {
+				throw new IpcClientError(
+					"timeout",
+					`${err.message} (may have been posted; check mattermost_read before retrying)`,
+				);
+			}
+			throw err;
 		});
 		if (res.loopBreakerTripped && this.#statusSnapshot) {
 			this.#statusSnapshot = { ...this.#statusSnapshot, loopBreakerTripped: true };
@@ -876,6 +922,15 @@ export class MattermostRuntime {
 			initialHandshake.resolve();
 		};
 
+		// One socket read can hold the `hello` reply and the events sent right after it. The reply
+		// resolves in a microtask, so handling events synchronously would run them without the new
+		// lease and silently drop their `ack`/`held`.
+		const afterReply = (handle: () => void): void => {
+			queueMicrotask(() => {
+				if (connectGen === this.#connectGen) handle();
+			});
+		};
+
 		const client = new DaemonIpcClient({
 			socketPath: this.getSocketPath(),
 			requestTimeoutMs: this.deps.requestTimeoutMs,
@@ -920,18 +975,9 @@ export class MattermostRuntime {
 				this.refreshWidget();
 				finishInitial();
 			},
-			onPush: event => {
-				if (connectGen !== this.#connectGen) return;
-				this.#onPushEvent(event);
-			},
-			onLeaseRevoked: event => {
-				if (connectGen !== this.#connectGen) return;
-				void this.#onLeaseRevoked(event);
-			},
-			onStatusUpdate: event => {
-				if (connectGen !== this.#connectGen) return;
-				this.#onStatusUpdate(event);
-			},
+			onPush: event => afterReply(() => this.#onPushEvent(event)),
+			onLeaseRevoked: event => afterReply(() => void this.#onLeaseRevoked(event)),
+			onStatusUpdate: event => afterReply(() => this.#onStatusUpdate(event)),
 			onError: err => {
 				if (connectGen !== this.#connectGen) return;
 				this.#lastError = err.message;

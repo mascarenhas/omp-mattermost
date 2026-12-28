@@ -262,4 +262,68 @@ describe("OutboundPolicyGuard", () => {
 		expect(retry.allowed).toBe(true);
 		expect(guard.reserveOutboundSlot(now).allowed).toBe(false);
 	});
+
+	describe("slots held by slow posts", () => {
+		let now: number;
+		let guard: OutboundPolicyGuard;
+
+		function reserve() {
+			const res = guard.reserveOutboundSlot();
+			if (!res.allowed) throw new Error(res.reason);
+			return res.reservation;
+		}
+
+		function useLimits(limits: { maxPostsPerMinute: number; maxBurstPosts: number }): void {
+			now = 9_000_000;
+			guard = new OutboundPolicyGuard({ ...DEFAULT_DAEMON_DEFAULTS, ...limits }, () => now);
+		}
+
+		test.each([
+			["per-minute", { maxPostsPerMinute: 1, maxBurstPosts: 5 }, 60_000],
+			["burst", { maxPostsPerMinute: 5, maxBurstPosts: 1 }, 10_000],
+		])("%s limit counts an upload that outlasts its window, then restarts at completion", (_name, limits, windowMs) => {
+			useLimits(limits);
+			const slow = reserve();
+			now += 5 * 60_000;
+			const blocked = guard.canPost();
+			expect(blocked.allowed).toBe(false);
+			expect(blocked.retryAfterMs).toBe(windowMs);
+
+			guard.commitOutboundSlot(slow);
+			now += windowMs - 1;
+			expect(guard.canPost().allowed).toBe(false);
+			now += 1;
+			expect(guard.canPost().allowed).toBe(true);
+		});
+
+		test("releasing a slow reservation frees its slot at once", () => {
+			useLimits({ maxPostsPerMinute: 1, maxBurstPosts: 1 });
+			const slow = reserve();
+			now += 120_000;
+			guard.releaseOutboundSlot(slow);
+			expect(guard.canPost().allowed).toBe(true);
+			expect(guard.getState().remainingPerMin).toBe(1);
+		});
+
+		test("an ambiguous outcome uses the slot for one window without counting toward the loop breaker", () => {
+			useLimits({ maxPostsPerMinute: 1, maxBurstPosts: 5 });
+			const slow = reserve();
+			now += 90_000;
+			guard.consumeOutboundSlot(slow);
+			expect(guard.canPost().allowed).toBe(false);
+			expect(guard.getState().recentAutoCount).toBe(0);
+			now += 60_000;
+			expect(guard.canPost().allowed).toBe(true);
+		});
+
+		test("a slot settles only once", () => {
+			useLimits({ maxPostsPerMinute: 3, maxBurstPosts: 3 });
+			const slot = reserve();
+			guard.commitOutboundSlot(slot);
+			guard.commitOutboundSlot(slot);
+			guard.consumeOutboundSlot(slot);
+			guard.releaseOutboundSlot(slot);
+			expect(guard.getState()).toMatchObject({ remainingPerMin: 2, recentAutoCount: 1 });
+		});
+	});
 });
