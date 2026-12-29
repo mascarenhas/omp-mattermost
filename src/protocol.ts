@@ -242,7 +242,7 @@ export const DEFAULT_DAEMON_DEFAULTS: Readonly<DaemonDefaults> = Object.freeze({
 	leasePolicy: "standby",
 	allowSubagentPresence: true,
 	allowHeadless: false,
-	summarizerTimeoutMs: 15_000,
+	summarizerTimeoutMs: 60_000,
 	wsHeartbeatMs: 30_000,
 	wsPongTimeoutMs: 15_000,
 	ipcHeartbeatMs: 30_000,

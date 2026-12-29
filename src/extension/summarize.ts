@@ -50,7 +50,7 @@ const UNSUPPORTED_PROVIDERS: Readonly<Record<string, true>> = Object.freeze({
 
 const SECRETS_ENABLED_SETTING_ID = "secrets.enabled";
 const DEFAULT_MAX_SUMMARY_TOKENS = 1_200;
-const DEFAULT_TIMEOUT_MS = 15_000;
+const DEFAULT_TIMEOUT_MS = 60_000;
 const DEFAULT_CACHE_CAPACITY = 16;
 
 export function checkTransportSupport(model: Pick<Model, "api" | "provider"> | null | undefined): TransportSupport {

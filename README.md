@@ -132,7 +132,7 @@ If `mattermost.json` is absent, `omp-mattermostd` reads `dirname(<WHOAMI.md>)/ma
 | Key | Required | Purpose |
 |---|---|---|
 | `MM_URL` | Yes | Primary Mattermost base URL (`https://...` or `http://...`) |
-| `MM_FALLBACK_URL` | No | Secondary URL used for automatic failover on connection errors |
+| `MM_FALLBACK_URL` | No | Secondary URL used for automatic failover on connection errors (periodically probes primary to fail back when reachable) |
 | `MM_TOKEN` | Yes | Bot or personal access bearer token (kept in daemon memory only) |
 | `MM_USERNAME` | No | Bot username (resolved from `/api/v4/users/me` if omitted) |
 | `MM_USER_ID` | No | Bot user ID (resolved from `/api/v4/users/me` if omitted) |
@@ -346,7 +346,7 @@ Keys accepted under `defaults` in `~/.omp/agent/omp-mattermost/config.json` (mos
 | `allowSubagentPresence` | `true` | Allow writable-profile subagents (`agentKind === "sub" && !profileReadOnly`) |
 | `allowHeadless` | `false` | Allow headless `main` sessions (`print` / `json` mode) |
 | `summarizerModel` | *(unset)* | Summarizer selector (`@memory`, `@smol`, `provider/id`, or `"off"`); defaults to `@memory` then `ctx.model` |
-| `summarizerTimeoutMs` | `15000` | Timeout (ms) for extension-side backlog summarization before fail-open fallback |
+| `summarizerTimeoutMs` | `60000` | Timeout (ms) for extension-side backlog summarization before fail-open fallback |
 | `maxAttachmentsPerPost` | `5` | Files allowed per `mattermost_post` call (`1`-`10`) |
 | `maxUploadBytes` / `maxDownloadBytes` | `10485760` / `20971520` | Per-file upload and download size limits (up to `50 MiB`) |
 | `attachmentsDir` | *(state dir)* | Attachment cache directory. Must be empty or an existing `omp-mattermost` cache (marked by `CACHEDIR.TAG`), because eviction deletes files in it |
