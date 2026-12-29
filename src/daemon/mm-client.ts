@@ -113,6 +113,10 @@ export interface MattermostClientOptions {
 	transferTimeoutMs?: number;
 	reconnectBaseMs?: number;
 	reconnectMaxMs?: number;
+	/** Initial interval (ms) between primary reachability probes while connected on a fallback URL (0 disables). */
+	primaryProbeMs?: number;
+	/** Maximum backoff interval (ms) between primary failback probes. */
+	primaryProbeMaxMs?: number;
 	backfillPerPage?: number;
 	sinceCeilingTrigger?: number;
 	fetchImpl?: typeof fetch;
@@ -128,6 +132,9 @@ const DEFAULT_WS_HEARTBEAT_MS = 30_000;
 const DEFAULT_WS_PONG_TIMEOUT_MS = 15_000;
 const DEFAULT_RECONNECT_BASE_MS = 1_000;
 const DEFAULT_RECONNECT_MAX_MS = 30_000;
+const DEFAULT_PRIMARY_PROBE_MS = 60_000;
+const DEFAULT_PRIMARY_PROBE_MAX_MS = 1_800_000;
+const PRIMARY_PROBE_TIMEOUT_MS = 5_000;
 const BACKFILL_PER_PAGE = 200;
 const BACKFILL_MAX_FORWARD_PAGES = 500;
 const BACKFILL_SINCE_OVERLAP_MS = 5_000;
@@ -306,6 +313,8 @@ export class MattermostClient implements MattermostClientApi {
 	readonly #transferTimeoutMs: number;
 	readonly #reconnectBaseMs: number;
 	readonly #reconnectMaxMs: number;
+	readonly #primaryProbeMs: number;
+	readonly #primaryProbeMaxMs: number;
 	readonly #backfillPerPage: number;
 	readonly #sinceCeilingTrigger: number;
 	readonly #fetchImpl: typeof fetch;
@@ -322,6 +331,7 @@ export class MattermostClient implements MattermostClientApi {
 	#wsSeq = 0;
 	#wsAttempt = 0;
 	#wsActiveUrlIdx = 0;
+	#wsDisconnectBaseIdx = 0;
 	#wsAuthenticated = false;
 	#pendingHelloConnectionId: string | null = null;
 	#helloEmitted = false;
@@ -330,6 +340,10 @@ export class MattermostClient implements MattermostClientApi {
 	#heartbeatTimer: TimerHandle | null = null;
 	#pongTimer: TimerHandle | null = null;
 	#reconnectTimer: TimerHandle | null = null;
+	#primaryProbeTimer: TimerHandle | null = null;
+	#primaryProbeAbort: AbortController | null = null;
+	#primaryProbeFailCount = 0;
+	#probingPrimaryFailback = false;
 	#wsGeneration = 0;
 
 	constructor(options: MattermostClientOptions) {
@@ -345,6 +359,16 @@ export class MattermostClient implements MattermostClientApi {
 		this.#transferTimeoutMs = options.transferTimeoutMs ?? DEFAULT_TRANSFER_TIMEOUT_MS;
 		this.#reconnectBaseMs = options.reconnectBaseMs ?? DEFAULT_RECONNECT_BASE_MS;
 		this.#reconnectMaxMs = options.reconnectMaxMs ?? DEFAULT_RECONNECT_MAX_MS;
+		this.#primaryProbeMs =
+			options.primaryProbeMs !== undefined && Number.isFinite(options.primaryProbeMs)
+				? Math.max(0, options.primaryProbeMs)
+				: DEFAULT_PRIMARY_PROBE_MS;
+		this.#primaryProbeMaxMs = Math.max(
+			this.#primaryProbeMs,
+			options.primaryProbeMaxMs !== undefined && Number.isFinite(options.primaryProbeMaxMs)
+				? Math.max(0, options.primaryProbeMaxMs)
+				: DEFAULT_PRIMARY_PROBE_MAX_MS,
+		);
 		this.#backfillPerPage = Math.max(1, Math.min(200, options.backfillPerPage ?? BACKFILL_PER_PAGE));
 		this.#sinceCeilingTrigger = Math.max(1, options.sinceCeilingTrigger ?? SINCE_CEILING_TRIGGER);
 		this.#fetchImpl = options.fetchImpl ?? fetch;
@@ -903,6 +927,9 @@ export class MattermostClient implements MattermostClientApi {
 		this.#handlers = handlers;
 		this.#wsClosed = false;
 		this.#wsAttempt = 0;
+		this.#wsDisconnectBaseIdx = 0;
+		this.#primaryProbeFailCount = 0;
+		this.#probingPrimaryFailback = false;
 		this.#openWs(true);
 	}
 
@@ -910,6 +937,9 @@ export class MattermostClient implements MattermostClientApi {
 		if (!this.#handlers) return;
 		this.#wsClosed = false;
 		this.#wsAttempt = 0;
+		this.#wsDisconnectBaseIdx = 0;
+		this.#primaryProbeFailCount = 0;
+		this.#probingPrimaryFailback = false;
 		this.#teardownSocketOnly();
 		this.#clearReconnectTimer();
 		this.#openWs(true);
@@ -918,6 +948,7 @@ export class MattermostClient implements MattermostClientApi {
 	close(): void {
 		this.#wsClosed = true;
 		this.#wsGeneration++;
+		this.#probingPrimaryFailback = false;
 		this.#clearReconnectTimer();
 		this.#teardownSocketOnly();
 		this.#setWsState("disconnected");
@@ -942,8 +973,23 @@ export class MattermostClient implements MattermostClientApi {
 		}
 	}
 
+	#clearPrimaryProbe(): void {
+		if (this.#primaryProbeTimer !== null) {
+			this.#timers.clearTimeout(this.#primaryProbeTimer);
+			this.#primaryProbeTimer = null;
+		}
+		if (this.#primaryProbeAbort !== null) {
+			const controller = this.#primaryProbeAbort;
+			this.#primaryProbeAbort = null;
+			try {
+				controller.abort();
+			} catch {}
+		}
+	}
+
 	#teardownSocketOnly(): void {
 		this.#clearHeartbeatTimers();
+		this.#clearPrimaryProbe();
 		this.#wsAuthenticated = false;
 		this.#pendingHelloConnectionId = null;
 		this.#helloEmitted = false;
@@ -966,12 +1012,11 @@ export class MattermostClient implements MattermostClientApi {
 		this.#clearReconnectTimer();
 		this.#teardownSocketOnly();
 
-		if (tryPrimaryFirst) {
+		if (tryPrimaryFirst || this.#urls.length <= 1) {
 			this.#wsActiveUrlIdx = 0;
-		} else if (this.#urls.length > 1) {
-			this.#wsActiveUrlIdx = this.#wsAttempt % this.#urls.length;
+			this.#wsDisconnectBaseIdx = 0;
 		} else {
-			this.#wsActiveUrlIdx = 0;
+			this.#wsActiveUrlIdx = (this.#wsDisconnectBaseIdx + this.#wsAttempt) % this.#urls.length;
 		}
 
 		this.#activeIdx = this.#wsActiveUrlIdx;
@@ -1054,13 +1099,12 @@ export class MattermostClient implements MattermostClientApi {
 					this.#wsAuthenticated = true;
 					this.#wsAttempt = 0;
 					this.#activeIdx = this.#wsActiveUrlIdx;
+					this.#wsDisconnectBaseIdx = this.#wsActiveUrlIdx;
 					this.#startHeartbeat(gen);
 					if (this.#pendingHelloConnectionId !== null && !this.#helloEmitted) {
 						const connId = this.#pendingHelloConnectionId;
 						this.#pendingHelloConnectionId = null;
-						this.#helloEmitted = true;
-						this.#setWsState("connected");
-						this.#handlers?.onHello?.(connId, this.activeUrl);
+						this.#completeWsHandshake(gen, connId);
 					}
 				} else {
 					const errText = isRecord(msg.error) && typeof msg.error.message === "string"
@@ -1094,9 +1138,7 @@ export class MattermostClient implements MattermostClientApi {
 				const connId = typeof data.connection_id === "string" ? data.connection_id : "";
 				if (this.#wsAuthenticated) {
 					if (!this.#helloEmitted) {
-						this.#helloEmitted = true;
-						this.#setWsState("connected");
-						this.#handlers?.onHello?.(connId, this.activeUrl);
+						this.#completeWsHandshake(gen, connId);
 					}
 				} else {
 					this.#pendingHelloConnectionId = connId;
@@ -1148,9 +1190,114 @@ export class MattermostClient implements MattermostClientApi {
 		}, this.#wsHeartbeatMs);
 	}
 
+	#completeWsHandshake(gen: number, connId: string): void {
+		if (gen !== this.#wsGeneration || this.#wsClosed || this.#helloEmitted) return;
+		this.#helloEmitted = true;
+		this.#activeIdx = this.#wsActiveUrlIdx;
+		this.#wsDisconnectBaseIdx = this.#wsActiveUrlIdx;
+		if (this.#wsActiveUrlIdx === 0) {
+			this.#probingPrimaryFailback = false;
+			this.#primaryProbeFailCount = 0;
+			this.#clearPrimaryProbe();
+		} else {
+			this.#probingPrimaryFailback = false;
+		}
+		this.#setWsState("connected");
+		this.#handlers?.onHello?.(connId, this.activeUrl);
+		if (gen === this.#wsGeneration && !this.#wsClosed && this.#wsAuthenticated && this.#wsActiveUrlIdx > 0) {
+			this.#schedulePrimaryProbe(gen);
+		}
+	}
+
+	#schedulePrimaryProbe(gen: number): void {
+		this.#clearPrimaryProbe();
+		if (
+			gen !== this.#wsGeneration ||
+			this.#wsClosed ||
+			!this.#wsAuthenticated ||
+			this.#wsActiveUrlIdx === 0 ||
+			this.#urls.length <= 1 ||
+			this.#primaryProbeMs <= 0
+		) {
+			return;
+		}
+		const delayMs = Math.min(
+			this.#primaryProbeMaxMs,
+			this.#primaryProbeMs * 2 ** Math.min(this.#primaryProbeFailCount, 10),
+		);
+		this.#primaryProbeTimer = this.#timers.setTimeout(() => {
+			this.#primaryProbeTimer = null;
+			void this.#probePrimary(gen);
+		}, delayMs);
+	}
+
+	async #probePrimary(gen: number): Promise<void> {
+		if (
+			gen !== this.#wsGeneration ||
+			this.#wsClosed ||
+			!this.#wsAuthenticated ||
+			this.#wsActiveUrlIdx === 0 ||
+			this.#urls.length <= 1
+		) {
+			return;
+		}
+		const primary = this.#urls[0]!;
+		const controller = new AbortController();
+		this.#primaryProbeAbort = controller;
+		const timeoutMs = Math.min(this.#requestTimeoutMs, PRIMARY_PROBE_TIMEOUT_MS);
+		const timeoutId = this.#timers.setTimeout(() => controller.abort(), timeoutMs);
+		let healthy = false;
+		try {
+			const res = await this.#fetchImpl(`${primary}/api/v4/users/me`, {
+				method: "GET",
+				headers: {
+					Authorization: `Bearer ${this.#token}`,
+					Accept: "application/json",
+				},
+				signal: controller.signal,
+			});
+			if (res.ok) {
+				const text = await res.text();
+				const parsed = text.trim() ? parseMattermostUser(JSON.parse(text)) : null;
+				healthy = parsed !== null;
+			} else {
+				await res.body?.cancel?.().catch(() => {});
+			}
+		} catch {
+			healthy = false;
+		} finally {
+			this.#timers.clearTimeout(timeoutId);
+			if (this.#primaryProbeAbort === controller) {
+				this.#primaryProbeAbort = null;
+			}
+		}
+
+		if (
+			gen !== this.#wsGeneration ||
+			this.#wsClosed ||
+			!this.#wsAuthenticated ||
+			this.#wsActiveUrlIdx === 0
+		) {
+			return;
+		}
+
+		if (healthy) {
+			this.#probingPrimaryFailback = true;
+			this.#wsAttempt = 0;
+			this.#openWs(true);
+		} else {
+			this.#primaryProbeFailCount++;
+			this.#schedulePrimaryProbe(gen);
+		}
+	}
+
 	#handleSocketDrop(gen: number, reason: string): void {
 		if (gen !== this.#wsGeneration) return;
 		this.#wsGeneration++;
+		if (this.#probingPrimaryFailback) {
+			this.#probingPrimaryFailback = false;
+			this.#primaryProbeFailCount++;
+		}
 		this.#teardownSocketOnly();
 		const cleanReason = this.#redact(reason);
 		this.#handlers?.onDisconnect?.(cleanReason);

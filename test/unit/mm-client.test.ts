@@ -665,6 +665,201 @@ describe("MattermostClient WebSocket handshake, events, heartbeat & failover rec
 		expect(states.length).toBeGreaterThan(0);
 	});
 
+	test("dropping a connected fallback WebSocket retries primary first before falling back again", () => {
+		const sockets: FakeWebSocket[] = [];
+		const timers = new FakeTimers();
+		const client = new MattermostClient({
+			url: "http://primary:8065",
+			fallbackUrl: "http://fallback:8065",
+			token: "secret-ws-tok",
+			reconnectBaseMs: 1_000,
+			primaryProbeMs: 0, // isolate disconnect-driven reconnect ordering
+			timers,
+			random: () => 0.5,
+			webSocketFactory: wsUrl => {
+				const s = new FakeWebSocket(wsUrl);
+				sockets.push(s);
+				return s;
+			},
+		});
+
+		client.connectWs({});
+		// 1. Primary fails at startup -> reconnect lands on fallback.
+		expect(sockets[0]!.url).toBe("ws://primary:8065/api/v4/websocket");
+		sockets[0]!.emitClose(1006, "dns failure");
+		timers.fireAllTimeouts();
+		expect(sockets[1]!.url).toBe("ws://fallback:8065/api/v4/websocket");
+
+		// 2. Fallback authenticates and finishes hello.
+		sockets[1]!.emitOpen();
+		const auth = JSON.parse(sockets[1]!.sent[0]!) as { seq: number };
+		sockets[1]!.emitMessage({ status: "OK", seq_reply: auth.seq });
+		sockets[1]!.emitMessage({ event: "hello", data: { connection_id: "fb-1" } });
+		expect(client.usingFallback).toBe(true);
+		expect(client.wsState).toBe("connected");
+
+		// 3. Fallback drops -> first reconnect attempt MUST try primary, not fallback again!
+		sockets[1]!.emitClose(1006, "fallback dropped");
+		timers.fireAllTimeouts();
+		expect(sockets[2]!.url).toBe("ws://primary:8065/api/v4/websocket");
+
+		// 4. If primary also fails, next attempt alternates back to fallback.
+		sockets[2]!.emitClose(1006, "primary still down");
+		timers.fireAllTimeouts();
+		expect(sockets[3]!.url).toBe("ws://fallback:8065/api/v4/websocket");
+
+		client.close();
+	});
+
+	test("connected fallback periodically probes primary, backs off on failure/broken-WS, recovers cleanly, and aborts on close", async () => {
+		const flushMicrotasks = async (): Promise<void> => {
+			for (let i = 0; i < 6; i++) await Promise.resolve();
+		};
+		const completeHandshake = (sock: FakeWebSocket, connId: string): void => {
+			sock.emitOpen();
+			const auth = JSON.parse(sock.sent[0]!) as { seq: number };
+			sock.emitMessage({ status: "OK", seq_reply: auth.seq });
+			sock.emitMessage({ event: "hello", data: { connection_id: connId } });
+		};
+
+		const sockets: FakeWebSocket[] = [];
+		const timers = new FakeTimers();
+		const probeCalls: string[] = [];
+		const hellos: Array<{ connId: string; url: string }> = [];
+		const stateEvents: Array<{ state: WsConnectionState; url: string; fallback: boolean }> = [];
+		let primaryHealth: "502" | "html" | "ok" = "502";
+
+		const fetchImpl = (async (input: RequestInfo | URL) => {
+			const url = String(input);
+			probeCalls.push(url);
+			if (primaryHealth === "502") return new Response("bad gateway", { status: 502 });
+			if (primaryHealth === "html") return new Response("<html>captive portal</html>", { status: 200 });
+			return new Response(
+				JSON.stringify({ id: "u-1", username: "vega", roles: "system_user", create_at: 1_700_000_000_000, delete_at: 0 }),
+				{ status: 200 },
+			);
+		}) as unknown as typeof fetch;
+
+		const client = new MattermostClient({
+			url: "http://primary:8065",
+			fallbackUrl: "http://fallback:8065",
+			token: "secret-ws-tok",
+			reconnectBaseMs: 1_000,
+			primaryProbeMs: 10_000,
+			primaryProbeMaxMs: 40_000,
+			fetchImpl,
+			timers,
+			random: () => 0.5,
+			webSocketFactory: wsUrl => {
+				const s = new FakeWebSocket(wsUrl);
+				sockets.push(s);
+				return s;
+			},
+		});
+
+		client.connectWs({
+			onStateChange: (state, activeUrl, usingFallback) => stateEvents.push({ state, url: activeUrl, fallback: usingFallback }),
+			onHello: (connId, activeUrl) => hellos.push({ connId, url: activeUrl }),
+		});
+
+		// Boot race: primary fails initially -> connects on fallback -> arms 10_000ms primary probe.
+		sockets[0]!.emitClose(1006, "boot dns race");
+		timers.fireAllTimeouts();
+		expect(sockets[1]!.url).toBe("ws://fallback:8065/api/v4/websocket");
+		completeHandshake(sockets[1]!, "fb-1");
+		expect(client.usingFallback).toBe(true);
+		expect([...timers.timeouts.values()].map(t => t.ms)).toEqual([10_000]);
+
+		// Probe 1: primary returns 502 -> stays on fallback without dropping socket, backs off to 20_000ms.
+		timers.fireAllTimeouts();
+		await flushMicrotasks();
+		expect(probeCalls).toEqual(["http://primary:8065/api/v4/users/me"]);
+		expect(sockets.length).toBe(2);
+		expect(client.usingFallback).toBe(true);
+		expect([...timers.timeouts.values()].map(t => t.ms)).toEqual([20_000]);
+
+		// Probe 2: primary returns 200 non-JSON HTML (captive portal) -> rejected, backs off to 40_000ms cap.
+		primaryHealth = "html";
+		timers.fireAllTimeouts();
+		await flushMicrotasks();
+		expect(sockets.length).toBe(2);
+		expect([...timers.timeouts.values()].map(t => t.ms)).toEqual([40_000]);
+
+		// Probe 3: primary HTTP returns valid Mattermost user -> attempts primary WS failback.
+		primaryHealth = "ok";
+		timers.fireAllTimeouts();
+		await flushMicrotasks();
+		expect(sockets.length).toBe(3);
+		expect(sockets[2]!.url).toBe("ws://primary:8065/api/v4/websocket");
+		expect(sockets[1]!.closed).toBe(true);
+
+		// Simulate broken WS proxy on primary: WS drops before auth -> falls back to fallback with capped 40_000ms backoff (no flapping).
+		sockets[2]!.emitClose(1006, "ws upgrade rejected");
+		timers.fireAllTimeouts(); // reconnect timer -> fallback
+		expect(sockets[3]!.url).toBe("ws://fallback:8065/api/v4/websocket");
+		completeHandshake(sockets[3]!, "fb-2");
+		expect(client.usingFallback).toBe(true);
+		expect([...timers.timeouts.values()].map(t => t.ms)).toEqual([40_000]);
+
+		// Probe 4: primary HTTP ok AND primary WS succeeds -> recovers cleanly to primary, clears fallback, resets probe backoff.
+		timers.fireAllTimeouts();
+		await flushMicrotasks();
+		expect(sockets[4]!.url).toBe("ws://primary:8065/api/v4/websocket");
+		completeHandshake(sockets[4]!, "pri-1");
+		expect(client.usingFallback).toBe(false);
+		expect(client.activeUrl).toBe("http://primary:8065");
+		expect(hellos[hellos.length - 1]).toEqual({ connId: "pri-1", url: "http://primary:8065" });
+		expect(stateEvents[stateEvents.length - 1]).toEqual({ state: "connected", url: "http://primary:8065", fallback: false });
+		// No primary probe timer armed while connected on primary.
+		expect(timers.timeouts.size).toBe(0);
+
+		// Verify backoff was reset: if primary drops later and fallback connects, next probe starts back at 10_000ms.
+		sockets[4]!.emitClose(1006, "later hiccup");
+		timers.fireAllTimeouts();
+		expect(sockets[5]!.url).toBe("ws://fallback:8065/api/v4/websocket");
+		completeHandshake(sockets[5]!, "fb-3");
+		expect([...timers.timeouts.values()].map(t => t.ms)).toEqual([10_000]);
+
+		// Close while an in-flight probe is pending: aborts signal and opens no stale socket on late resolve.
+		let probeSignal: AbortSignal | undefined;
+		let resolvePendingProbe: ((res: Response) => void) | undefined;
+		const client2Sockets: FakeWebSocket[] = [];
+		const client2Timers = new FakeTimers();
+		const client2 = new MattermostClient({
+			url: "http://primary:8065",
+			fallbackUrl: "http://fallback:8065",
+			token: "secret-ws-tok",
+			primaryProbeMs: 5_000,
+			timers: client2Timers,
+			random: () => 0.5,
+			fetchImpl: ((_input: RequestInfo | URL, init?: RequestInit) => {
+				probeSignal = init?.signal ?? undefined;
+				return new Promise<Response>(resolve => {
+					resolvePendingProbe = resolve;
+				});
+			}) as unknown as typeof fetch,
+			webSocketFactory: wsUrl => {
+				const s = new FakeWebSocket(wsUrl);
+				client2Sockets.push(s);
+				return s;
+			},
+		});
+		client2.connectWs({});
+		client2Sockets[0]!.emitClose(1006, "boot fail");
+		client2Timers.fireAllTimeouts();
+		completeHandshake(client2Sockets[1]!, "fb-c2");
+		client2Timers.fireAllTimeouts(); // starts pending fetch
+		expect(probeSignal?.aborted).toBe(false);
+		client2.close();
+		expect(probeSignal?.aborted).toBe(true);
+		resolvePendingProbe?.(new Response(JSON.stringify({ id: "u-1", username: "vega", is_bot: true }), { status: 200 }));
+		await flushMicrotasks();
+		expect(client2Sockets.length).toBe(2);
+		expect(client2Timers.timeouts.size).toBe(0);
+
+		client.close();
+	});
+
 	test("#62 #1: parsePostsListPayload builds pages strictly from `order`, ignoring thread root/reply extras in `posts`", async () => {
 		const ancientRoot = makePost("old_root", 1_000, { message: "@vega ancient ask" });
 		const ancientReply = makePost("old_reply", 2_000, { root_id: "old_root", message: "ancient reply" });

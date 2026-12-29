@@ -905,4 +905,8 @@ describe("M6 evaluateEligibility & M5/#25 formatDeliveryBatch", () => {
 		expect(distinctHandles.content).toContain("from=ops (operator)");
 		expect(distinctHandles.content).toContain("from=remote:alice (operator)");
 	});
+
+	test("default summarizerTimeoutMs allows reasoning/bridge models enough headroom (60s)", () => {
+		expect(DEFAULT_DAEMON_DEFAULTS.summarizerTimeoutMs).toBe(60_000);
+	});
 });
